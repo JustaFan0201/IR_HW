@@ -52,9 +52,18 @@ CONTEXT_NAMES = {CONTEXT_PAGE: "分群依據：整頁", CONTEXT_QUERY: "分群�
 
 # ---------------------------------------------------------------- 標示查詢詞
 
+def boolean_expression(query):
+    """布林運算式；不是布林查詢回傳 None。語法錯誤 (例如引號不成對) 也回傳 None：
+    傳統方案在 Search.search 就已經報錯，走到這裡的只有語意／混合，字串原樣交給模型即可。"""
+    try:
+        return Search.parse_boolean_query(query)
+    except ValueError:
+        return None
+
+
 def query_terms_for_highlight(query, suggestions):
     """查詢裡要標示的詞幹 (含萬用字元展開的詞與拼字建議)。"""
-    expression = Search.parse_boolean_query(query)
+    expression = boolean_expression(query)
     terms = set(Search.get_boolean_terms(expression)) if expression is not None else set(analyze(query))
     for matches in suggestions.values():
         terms.update(matches[:1])
@@ -98,7 +107,7 @@ FEEDBACK_SHOWN_TERMS = 10  # 結果頁顯示 Rocchio 加入的前幾個詞
 
 def scoring_terms(q, suggestions, apply_suggestions):
     """與 Search.search 相同的計分詞與布林運算式 (含拼字建議替換)，回傳 (terms, expression)。"""
-    expression = Search.parse_boolean_query(q)
+    expression = boolean_expression(q)
     if expression is not None:
         if apply_suggestions and suggestions:
             expression = Search.replace_boolean_terms(expression, suggestions)
@@ -111,15 +120,17 @@ def scoring_terms(q, suggestions, apply_suggestions):
 
 # ---------------------------------------------------------------- 擴展詞建議
 
-def expansion_suggestions(q, top_ids, get_text):
+def expansion_suggestions(q, top_ids, get_text, exclude_terms):
     """擴展詞建議 [(詞幹, 顯示用的原文寫法)]，最多 EXPAND_TERMS_M 個。
 
     用模組 A 的 expand_terms() 取前 PRF_DOCS 篇的高權重詞，網頁端再做兩件事：
       - 濾掉數字、單一字母這類雜訊 (例如 7667、ý)，所以多要一些候選詞再篩
       - 索引存的是詞幹 (sauc、ingredi)，從這幾篇的內文找出最常見的原文寫法 (sauce、ingredients)；
         找不到 (WARC 還沒掃完) 就顯示詞幹
+    exclude_terms：不要建議的詞幹 (原查詢詞與套用拼字建議後的詞)。
     """
-    candidates = [term for term, _ in feedback.expand_terms(q, top_ids, m=EXPAND_TERMS_M * 4)
+    candidates = [term for term, _ in feedback.expand_terms(q, top_ids, m=EXPAND_TERMS_M * 4,
+                                                             already_analyzed_terms=list(exclude_terms))
                   if len(term) >= 3 and term.isascii() and term.isalpha()][:EXPAND_TERMS_M]
     counts = {term: Counter() for term in candidates}
     for doc_id in top_ids:
@@ -279,9 +290,18 @@ class App:
                 _, suggestions, notes = Search.search(q, interactive=False, apply_suggestions=apply_suggestions)
                 results, added = rocchio_rerank(q, suggestions, apply_suggestions, rel_ids, nonrel_ids)
             elif weighting in MODEL_SCHEMES:
-                # 模型排序不經過拼字建議與萬用字元展開：查詢字串原樣交給模型 (混合排序的 BM25 部分照常斷詞)
-                results, suggestions, notes = model_search(q, weighting, search_top), {}, []
-                if weighting == SEMANTIC and Search.parse_boolean_query(q) is not None:
+                # 語意：查詢字串原樣交給模型，沒有拼字建議與萬用字元展開
+                # 混合：BM25 部分照常斷詞，拼字建議與萬用字元說明也照常顯示 (套用建議只影響 BM25 部分)
+                suggestions, notes = {}, []
+                if weighting == HYBRID:
+                    try:
+                        _, suggestions, notes = Search.search(q, interactive=False, weighting="bm25",
+                                                              apply_suggestions=apply_suggestions)
+                    except ValueError as error:
+                        model_notice = (f"<div class='notice'>這個查詢無法用 BM25 計分 ({html.escape(str(error))})，"
+                                        f"這次只用語意排序。</div>")
+                results = model_search(q, weighting, search_top, apply_suggestions)
+                if weighting == SEMANTIC and boolean_expression(q) is not None:
                     model_notice = ("<div class='notice'>語意檢索不支援布林、片語與萬用字元語法，查詢字串會原樣交給模型；"
                                     "要用這些語法請選「混合」或傳統方案。</div>")
             else:
@@ -290,9 +310,10 @@ class App:
                     top_k=search_top, apply_suggestions=apply_suggestions)
         except ValueError as error:
             return f"<div class='notice'>查詢錯誤：{html.escape(str(error))}</div>"
-        except (FileNotFoundError, ImportError) as error:      # 沒有語意向量檔或沒裝 sentence-transformers
+        except (OSError, ImportError) as error:    # 沒有語意向量檔、模型下載失敗 (沒網路) 或沒裝 sentence-transformers
             return (f"<div class='notice'>語意檢索無法使用：{html.escape(str(error))}"
-                    f"<br>請先執行 <code>python SourceCode/semantic.py --build</code>，或改選傳統方案。</div>")
+                    f"<br>請確認已執行 <code>python SourceCode/semantic.py --build</code>，且模型已下載 (第一次需要網路)；"
+                    f"或改選傳統方案。</div>")
         elapsed = (time.perf_counter() - started) * 1000
 
         parts = [model_notice]
@@ -361,15 +382,21 @@ class App:
         parts.append(f"<div class='meta'>{found}，{shown_text} · "
                      f"{mode} · {elapsed:.0f} ms</div>")
         # 擴展詞建議：回饋模式已經由 Rocchio 自動加詞；布林查詢加一個詞會改變運算式的意思，都不顯示
-        if results and not use_feedback and Search.parse_boolean_query(q) is None:
+        if results and not use_feedback and boolean_expression(q) is None:
             get_text = (lambda d: (self.store.get(d) or (None, ""))[1]) if self.store.ready else (lambda d: "")
-            words = expansion_suggestions(q, [doc_id for doc_id, _ in results[:PRF_DOCS]], get_text)
+            # 選了某一群時，建議詞取自該群 (與畫面上的文件一致)
+            source_ids = shown[:PRF_DOCS] if selected is not None else [doc_id for doc_id, _ in results[:PRF_DOCS]]
+            source_text = (f"群 {selected} 的前 {len(source_ids)} 篇" if selected is not None
+                           else f"前 {len(source_ids)} 篇")
+            exclude = set(analyze(q)) | set(scoring_terms(q, suggestions, apply_suggestions)[0])
+            words = expansion_suggestions(q, source_ids, get_text, exclude)
             if words:
+                # 帶著 apply：已套用的拼字建議在加詞後仍然有效
                 links = "".join(
-                    f"<a href='{html.escape(self.view_url(f'{q} {word}', weighting, top, cm, k, cx=cx))}' "
+                    f"<a href='{html.escape(self.view_url(f'{q} {word}', weighting, top, cm, k, apply=apply_suggestions, cx=cx))}' "
                     f"title='加入「{html.escape(word, quote=True)}」重新搜尋'>+ {html.escape(word)}</a>"
                     for _, word in words)
-                parts.append(f"<div class='expand'>相關詞建議 (取自前 {min(PRF_DOCS, len(results))} 篇)：{links}</div>")
+                parts.append(f"<div class='expand'>相關詞建議 (取自{source_text})：{links}</div>")
         parts.append(no_structure_notice)
         if not results:
             parts.append("<div class='empty'>找不到符合的搜尋結果。</div>")
@@ -473,11 +500,11 @@ class App:
                     f"<div class='id sub'>{html.escape(doc_id)}</div>{cut}<div class='fulltext'>{highlight(text, terms)}</div>")
 
 
-def model_search(q, weighting, top):
-    """語意或混合排序，回傳 [(doc_id, 分數)]。"""
+def model_search(q, weighting, top, apply_suggestions=False):
+    """語意或混合排序，回傳 [(doc_id, 分數)]。apply_suggestions 只影響混合排序的 BM25 部分。"""
     if weighting == SEMANTIC:
         return semantic.semantic_search(q, top)
-    return semantic.hybrid(q, top)
+    return semantic.hybrid(q, top, apply_suggestions=apply_suggestions)
 
 
 def cluster_signature(analysis):
@@ -529,6 +556,8 @@ if __name__ == "__main__":
     parser.add_argument("--champion", type=Search.positive_int, metavar="R",
                         help="啟用 champion list 近似檢索 (只對與 --weighting 相同的方案生效)")
     args = parser.parse_args()
+    if args.champion is not None and args.weighting in MODEL_SCHEMES:
+        parser.error("--champion 只適用於 tfidf／tfidf-raw／bm25，不能搭配 --weighting semantic／hybrid")
 
     Search.load_index()
     if args.champion is not None:
@@ -548,7 +577,7 @@ if __name__ == "__main__":
             semantic.load_vectors()
             semantic.encode_query("warm up")
             print(f"語意模型與文件向量載入完成 ({time.perf_counter() - started:.1f} 秒)")
-        except (FileNotFoundError, ValueError, ImportError) as error:
+        except (OSError, ValueError, ImportError) as error:     # OSError 含找不到向量檔、模型下載失敗
             print(f"[提醒] 語意檢索無法使用 ({error})，網頁的「語意／混合」會顯示錯誤，其他方案不受影響。")
     threading.Thread(target=preload_semantic, daemon=True).start()
 
