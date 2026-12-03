@@ -37,31 +37,45 @@ def _model():
         return _load_model()
 
 
+MODEL_RETRY_SECONDS = 60    # 暫時性的載入失敗 (例如網路還沒連上) 過多久可以再試
+
+
 def _load_model():
-    # 載入失敗過就直接丟同一個錯誤：不要每個請求都在鎖上重試、卡到網路逾時 (要重試請重新啟動)
-    if _state["model_error"] is not None:
-        raise _state["model_error"]
-    if _state["model"] is None:
-        try:
-            from sentence_transformers import SentenceTransformer
-            try:    # 先用電腦裡已下載的模型，不上網檢查新版本 (demo 現場沒網路也不會卡住)
-                _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu", local_files_only=True)
-            except OSError:     # 本機找不到模型 (第一次執行)：上網下載；其他錯誤 (例如版本太舊) 直接往外丟
-                print(f"本機沒有模型 {SEMANTIC_MODEL}，從 Hugging Face 下載 (只有第一次需要)…")
-                _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu")
-        except ImportError as error:
-            _state["model_error"] = SemanticUnavailable(
-                f"沒有安裝 sentence-transformers ({error})，請執行 pip install -r requirements.txt")
-            raise _state["model_error"] from error
-        except TypeError as error:   # 2.3 版以前沒有 local_files_only 參數
-            _state["model_error"] = SemanticUnavailable(
-                f"sentence-transformers 版本太舊 ({error})，請執行 pip install -U \"sentence-transformers>=2.3\"")
-            raise _state["model_error"] from error
-        except Exception as error:   # 下載失敗 (沒網路)、快取損毀等
-            _state["model_error"] = SemanticUnavailable(
-                f"模型 {SEMANTIC_MODEL} 載入失敗 ({type(error).__name__}: {error})；"
-                f"第一次使用需要網路下載，快取損毀時請刪除 Hugging Face 快取後重新啟動")
-            raise _state["model_error"] from error
+    # 載入失敗過：永久性的錯誤 (沒裝套件、版本太舊) 直接丟；暫時性的錯誤 (下載失敗等) 在冷卻時間內直接丟，
+    # 之後允許重試。這樣不會每個請求都在鎖上卡到網路逾時，網路恢復後也不用重啟伺服器
+    failure = _state["model_error"]
+    if failure is not None:
+        error, permanent, failed_at = failure
+        if permanent or time.monotonic() - failed_at < MODEL_RETRY_SECONDS:
+            raise error
+        _state["model_error"] = None
+    if _state["model"] is not None:
+        return _state["model"]
+
+    def fail(message, cause, permanent):
+        _state["model_error"] = (SemanticUnavailable(message), permanent, time.monotonic())
+        raise _state["model_error"][0] from cause
+
+    try:
+        from sentence_transformers import SentenceTransformer
+    except ImportError as error:
+        fail(f"沒有安裝 sentence-transformers ({error})，請執行 pip install -r requirements.txt", error, True)
+    try:    # 先用電腦裡已下載的模型，不上網檢查新版本 (demo 現場沒網路也不會卡住)
+        _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu", local_files_only=True)
+        return _state["model"]
+    except TypeError as error:  # 只有這一行的 TypeError 代表 2.3 版以前沒有 local_files_only 參數
+        fail(f"sentence-transformers 版本太舊 ({error})，請執行 pip install -U \"sentence-transformers>=2.3\"", error, True)
+    except OSError:             # 本機找不到模型 (第一次執行)：往下上網下載
+        pass
+    except Exception as error:  # 快取損毀、torch／transformers 不相容等
+        fail(f"模型 {SEMANTIC_MODEL} 載入失敗 ({type(error).__name__}: {error})；"
+             f"快取損毀時請刪除 Hugging Face 快取，{MODEL_RETRY_SECONDS} 秒後會再試", error, False)
+    print(f"本機沒有模型 {SEMANTIC_MODEL}，從 Hugging Face 下載 (只有第一次需要)…")
+    try:
+        _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu")
+    except Exception as error:  # 沒網路等：暫時性，冷卻後允許重試
+        fail(f"模型 {SEMANTIC_MODEL} 下載失敗 ({type(error).__name__}: {error})；第一次使用需要網路，"
+             f"{MODEL_RETRY_SECONDS} 秒後會再試", error, False)
     return _state["model"]
 
 
@@ -144,10 +158,12 @@ def _is_boolean(query):
 
 
 @lru_cache(maxsize=64)
-def _hybrid_parts(query, apply_suggestions=False):
+def _hybrid_parts(query, apply_suggestions=False, pool=HYBRID_POOL):
     """回傳 (parts, info)。parts = [(doc_id, 正規化 BM25, 正規化語意)]，候選集 = BM25 前 HYBRID_POOL 名 ∪ 語意前 HYBRID_POOL 名；
     info = {"suggestions", "notes", "bm25_error", "boolean_error"}：BM25 部分的拼字建議、萬用字元說明、無法計分的原因，
     以及是否為無法計分的布林查詢 (這時 parts 是空的，不退回語意)。
+    pool：候選集兩邊各取前幾名 (至少 HYBRID_POOL；要求的篇數更多時跟著放大)。正規化的下限固定用第 HYBRID_POOL 名，
+    所以同一篇文件的分數不會因為要求的篇數不同而改變。
 
     兩邊的分數尺度不同 (BM25 沒有上限、cosine 約 -0.2~0.8)，所以各自用「第 1 名 → 1、第 HYBRID_POOL 名 → 0」
     正規化後再加權。只出現在一邊的文件，另一邊也用它的實際分數計算 (BM25 沒有命中任何查詢詞就是 0)。
@@ -183,12 +199,13 @@ def _hybrid_parts(query, apply_suggestions=False):
         keep = [rows[d] for d in bm25 if d in rows]
         allowed[keep] = scores[keep]
         scores = allowed
-    top = _top_indices(scores, HYBRID_POOL)
+    top = _top_indices(scores, pool)
     top = top[np.isfinite(scores[top])]
     sem_ceiling = float(scores[top[0]]) if len(top) else 0.0
-    sem_floor = float(scores[top[-1]]) if len(top) else 0.0    # 布林過濾後不足 HYBRID_POOL 篇時就是剩下的最低分
+    # 第 HYBRID_POOL 名當下限；布林過濾後不足 HYBRID_POOL 篇時就是剩下的最低分
+    sem_floor = float(scores[top[min(HYBRID_POOL, len(top)) - 1]]) if len(top) else 0.0
 
-    candidates = list(dict.fromkeys([d for d, _ in bm25_ranked[:HYBRID_POOL]] + [doc_ids[i] for i in top]))
+    candidates = list(dict.fromkeys([d for d, _ in bm25_ranked[:pool]] + [doc_ids[i] for i in top]))
     parts = []
     for doc_id in candidates:
         bm25_norm = _normalize(bm25.get(doc_id, 0.0), bm25_floor, bm25_ceiling) if bm25_ranked else 0.0
@@ -206,7 +223,7 @@ def hybrid_with_info(query, k=10, alpha=None, apply_suggestions=False):
         raise ValueError(f"alpha 必須在 0~1 之間：{alpha}")
     if not query.strip() or k <= 0:
         return [], {"suggestions": {}, "notes": [], "bm25_error": None, "boolean_error": False}
-    parts, info = _hybrid_parts(query, apply_suggestions)
+    parts, info = _hybrid_parts(query, apply_suggestions, max(HYBRID_POOL, k))
     info = copy.deepcopy(info)      # _hybrid_parts 有快取：回傳複本，呼叫端修改不會影響之後同一查詢的結果
     combined = [(doc_id, alpha * b + (1 - alpha) * s) for doc_id, b, s in parts]
     combined.sort(key=lambda item: item[1], reverse=True)
@@ -215,7 +232,7 @@ def hybrid_with_info(query, k=10, alpha=None, apply_suggestions=False):
 
 def hybrid(query, k=10, alpha=None, apply_suggestions=False):
     """混合排序：α × BM25 + (1−α) × 語意 (兩者已正規化到 0~1)。alpha 預設 config.HYBRID_ALPHA。
-    回傳 [(doc_id, 混合分數)]，分數高到低；最多回傳候選集的篇數 (約 HYBRID_POOL ~ 2×HYBRID_POOL)。"""
+    回傳 [(doc_id, 混合分數)]，分數高到低；候選集會放大到至少 k 篇。"""
     return hybrid_with_info(query, k, alpha, apply_suggestions)[0]
 
 
