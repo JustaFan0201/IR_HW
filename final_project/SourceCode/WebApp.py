@@ -3,7 +3,9 @@
     python SourceCode/WebApp.py [--port 8000] [--top 10] [--weighting tfidf] [--champion R]
 
 啟動後開啟 http://127.0.0.1:8000 。功能：
-  - 搜尋框 (支援布林、片語、鄰近、萬用字元) 與權重方案、顯示筆數選單
+  - 搜尋框 (支援布林、片語、鄰近、萬用字元) 與排序方案、顯示筆數選單
+  - 排序方案：tfidf / tfidf-raw / bm25 (傳統)、語意 (模組 C，sentence-transformers)、
+    混合 (α × BM25 + (1−α) × 語意)；語意與混合需要先執行 python SourceCode/semantic.py --build
   - 拼字/發音建議，點一下就套用
   - 結果摘要並標示查詢詞 (highlighting)，點標題可看全文 (同樣標示)
   - 結果分群 (模組 B)：對前 N 篇結果做 k-means / 階層式分群，左側欄顯示各群標籤與篇數，點一群只看該群；
@@ -21,17 +23,23 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 import Search
 import clustering
 import feedback
+import semantic
 from docs import DocStore
 from analyzer import analyze, token_spans
-from config import (CLUSTER_METHOD, CLUSTER_TOP_N, DEFAULT_WEIGHTING, ROCCHIO_ALPHA, ROCCHIO_BETA,
-                    ROCCHIO_GAMMA, TOP_K,
+from config import (CLUSTER_METHOD, CLUSTER_TOP_N, DEFAULT_WEIGHTING, HYBRID_ALPHA, ROCCHIO_ALPHA, ROCCHIO_BETA,
+                    ROCCHIO_GAMMA, SEMANTIC_MODEL, TOP_K,
                     WARC_FILE_PATH)
 
 SNIPPET_CHARS = 300
 FULL_TEXT_CHARS = 100_000
 TOP_CHOICES = (10, 20, 50, 100)
 EXAMPLES = ['airplanes', 'United States government', 'hong AND NOT kong', '"hong kong"~5',
-            'govern*', 'goverment', 'mikrosoft', 'java', 'apple', 'jaguar']
+            'govern*', 'goverment', 'mikrosoft', 'java', 'apple', 'jaguar', 'footwear']
+# 排序方案：傳統 (Search.py) + 模型 (semantic.py)
+SEMANTIC, HYBRID = "semantic", "hybrid"
+MODEL_SCHEMES = (SEMANTIC, HYBRID)
+ALL_SCHEMES = Search.WEIGHTING_SCHEMES + MODEL_SCHEMES
+SCHEME_NAMES = {SEMANTIC: "語意", HYBRID: f"混合 (α={HYBRID_ALPHA:g})"}
 CLUSTER_OFF = "off"
 CLUSTER_CHOICES = (CLUSTER_OFF,) + clustering.METHODS
 K_CHOICES = (2, 3, 4, 5, 6, 7, 8)
@@ -171,8 +179,8 @@ class App:
 
     def search_form(self, q, weighting, top, cm, k, cx=CONTEXT_PAGE):
         weight_options = "".join(
-            f"<option value='{w}'{' selected' if w == weighting else ''}>{w}</option>"
-            for w in Search.WEIGHTING_SCHEMES)
+            f"<option value='{w}'{' selected' if w == weighting else ''}>{SCHEME_NAMES.get(w, w)}</option>"
+            for w in ALL_SCHEMES)
         top_options = "".join(
             f"<option value='{n}'{' selected' if n == top else ''}>前 {n} 名</option>"
             for n in sorted(set(TOP_CHOICES) | {top}))
@@ -188,7 +196,7 @@ class App:
             f"<a href='/?q={html.escape(requests_quote(e))}&weighting={weighting}&top={top}&cm={cm}&cx={cx}"
             f"{f'&k={k}' if k else ''}'>{html.escape(e)}</a>"
             for e in EXAMPLES)
-        return (f"<h1>IR 期末專案搜尋</h1><p class='sub'>向量空間模型 (TF-IDF + cosine)，索引來自 HW1，共 {Search.TOTAL_DOCS:,} 篇</p>"
+        return (f"<h1>IR 期末專案搜尋</h1><p class='sub'>傳統 (TF-IDF、BM25)、語意 ({SEMANTIC_MODEL}) 與混合排序，索引來自 HW1，共 {Search.TOTAL_DOCS:,} 篇</p>"
                 f"<form class='search' action='/' method='get'>"
                 f"<input type='text' name='q' value='{html.escape(q, quote=True)}' placeholder='例如：hong AND NOT kong' autofocus>"
                 f"<select name='weighting'>{weight_options}</select><select name='top'>{top_options}</select>"
@@ -199,7 +207,7 @@ class App:
     def home(self, params):
         q = params.get("q", [""])[0].strip()
         weighting = params.get("weighting", [self.weighting])[0]
-        if weighting not in Search.WEIGHTING_SCHEMES:
+        if weighting not in ALL_SCHEMES:
             weighting = self.weighting
         try:
             top = max(1, min(500, int(params.get("top", [self.top])[0])))
@@ -240,18 +248,30 @@ class App:
         started = time.perf_counter()
         # (3) 要分群時，champion list 模式也要保證至少有 CLUSTER_TOP_N 篇精確計分的結果 (不足時 Search 會退回精確計分)
         search_top = top if cm == CLUSTER_OFF else max(top, CLUSTER_TOP_N)
+        use_feedback = bool(rel_ids or nonrel_ids)
+        model_notice = ""
         try:
-            results, suggestions, notes = Search.search(
-                q, interactive=False, weighting=weighting, use_champion=self.champion is not None,
-                top_k=search_top, apply_suggestions=apply_suggestions)
-            use_feedback = bool(rel_ids or nonrel_ids)
-            if use_feedback:
+            if use_feedback:        # 回饋一律用 tfidf cosine + Rocchio 重排 (不論選了哪個排序方案)
+                _, suggestions, notes = Search.search(q, interactive=False, apply_suggestions=apply_suggestions)
                 results, added = rocchio_rerank(q, suggestions, apply_suggestions, rel_ids, nonrel_ids)
+            elif weighting in MODEL_SCHEMES:
+                # 模型排序不經過拼字建議與萬用字元展開：查詢字串原樣交給模型 (混合排序的 BM25 部分照常斷詞)
+                results, suggestions, notes = model_search(q, weighting, search_top), {}, []
+                if weighting == SEMANTIC and Search.parse_boolean_query(q) is not None:
+                    model_notice = ("<div class='notice'>語意檢索不支援布林、片語與萬用字元語法，查詢字串會原樣交給模型；"
+                                    "要用這些語法請選「混合」或傳統方案。</div>")
+            else:
+                results, suggestions, notes = Search.search(
+                    q, interactive=False, weighting=weighting, use_champion=self.champion is not None,
+                    top_k=search_top, apply_suggestions=apply_suggestions)
         except ValueError as error:
             return f"<div class='notice'>查詢錯誤：{html.escape(str(error))}</div>"
+        except (FileNotFoundError, ImportError) as error:      # 沒有語意向量檔或沒裝 sentence-transformers
+            return (f"<div class='notice'>語意檢索無法使用：{html.escape(str(error))}"
+                    f"<br>請先執行 <code>python SourceCode/semantic.py --build</code>，或改選傳統方案。</div>")
         elapsed = (time.perf_counter() - started) * 1000
 
-        parts = []
+        parts = [model_notice]
         if use_feedback:
             added_text = "、".join(html.escape(t) for t, _ in added) or "(無)"
             clear = self.view_url(q, weighting, top, cm, k, None, apply_suggestions, cx)  # 清掉回饋後結果清單不同，不帶 cl
@@ -300,6 +320,10 @@ class App:
 
         if use_feedback:                    # rocchio_rerank 一律用精確的 tfidf cosine，權重方案與 champion list 都沒用到
             mode = "tfidf cosine + Rocchio 回饋"
+        elif weighting == SEMANTIC:
+            mode = f"語意 ({SEMANTIC_MODEL}，cosine)"
+        elif weighting == HYBRID:
+            mode = f"混合：{HYBRID_ALPHA:g} × BM25 + {1 - HYBRID_ALPHA:g} × 語意 (各自正規化到 0~1)"
         else:
             mode = weighting + ("，champion list 近似計分" if self.champion is not None else "")
         if selected is not None:
@@ -308,7 +332,9 @@ class App:
         else:
             shown = [doc_id for doc_id, _ in results[:top]]
             shown_text = f"顯示前 {min(top, len(results))} 名"
-        parts.append(f"<div class='meta'>命中 {len(results):,} 篇，{shown_text} · "
+        found = f"取分數最高的 {len(results):,} 篇" if weighting in MODEL_SCHEMES and not use_feedback \
+            else f"命中 {len(results):,} 篇"   # 語意對每篇都有分數，沒有「命中」的概念
+        parts.append(f"<div class='meta'>{found}，{shown_text} · "
                      f"{mode} · {elapsed:.0f} ms</div>")
         parts.append(no_structure_notice)
         if not results:
@@ -413,6 +439,13 @@ class App:
                     f"<div class='id sub'>{html.escape(doc_id)}</div>{cut}<div class='fulltext'>{highlight(text, terms)}</div>")
 
 
+def model_search(q, weighting, top):
+    """語意或混合排序，回傳 [(doc_id, 分數)]。"""
+    if weighting == SEMANTIC:
+        return semantic.semantic_search(q, top)
+    return semantic.hybrid(q, top)
+
+
 def cluster_signature(analysis):
     """一次分群結果的簽章 (文件 -> 群編號的對應)：群編號只在同一次分群裡有意義，網址帶著它，
     之後結果清單或分群方式變了就對不上，這時忽略網址上的群編號。"""
@@ -458,7 +491,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--top", type=Search.positive_int, default=TOP_K, help="預設顯示前 N 名")
-    parser.add_argument("--weighting", choices=Search.WEIGHTING_SCHEMES, default=DEFAULT_WEIGHTING)
+    parser.add_argument("--weighting", choices=ALL_SCHEMES, default=DEFAULT_WEIGHTING)
     parser.add_argument("--champion", type=Search.positive_int, metavar="R",
                         help="啟用 champion list 近似檢索 (只對與 --weighting 相同的方案生效)")
     args = parser.parse_args()
@@ -474,6 +507,16 @@ if __name__ == "__main__":
             clustering.build_doc_matrix()
             print(f"分群用的文件向量建立完成 ({time.perf_counter() - started:.1f} 秒)")
         threading.Thread(target=build_cluster_matrix, daemon=True).start()
+
+    def preload_semantic():      # 先載入模型與文件向量，第一次選「語意／混合」時才不用等十幾秒
+        try:
+            started = time.perf_counter()
+            semantic.load_vectors()
+            semantic.encode_query("warm up")
+            print(f"語意模型與文件向量載入完成 ({time.perf_counter() - started:.1f} 秒)")
+        except (FileNotFoundError, ValueError, ImportError) as error:
+            print(f"[提醒] 語意檢索無法使用 ({error})，網頁的「語意／混合」會顯示錯誤，其他方案不受影響。")
+    threading.Thread(target=preload_semantic, daemon=True).start()
 
     store = DocStore(WARC_FILE_PATH)
     if store.available:

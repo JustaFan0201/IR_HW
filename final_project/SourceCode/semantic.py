@@ -24,7 +24,11 @@ _state = {"model": None, "vectors": None, "doc_ids": None, "rows": None}
 def _model():
     if _state["model"] is None:
         from sentence_transformers import SentenceTransformer
-        _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu")
+        try:    # 先用電腦裡已下載的模型，不上網檢查新版本 (demo 現場沒網路也不會卡住)
+            _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu", local_files_only=True)
+        except Exception:   # 還沒下載過 (第一次執行)：上網下載
+            print(f"本機沒有模型 {SEMANTIC_MODEL}，從 Hugging Face 下載 (只有第一次需要)…")
+            _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu")
     return _state["model"]
 
 
