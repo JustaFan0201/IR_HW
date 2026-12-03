@@ -287,20 +287,26 @@ class App:
         model_notice = ""
         try:
             if use_feedback:        # 回饋一律用 tfidf cosine + Rocchio 重排 (不論選了哪個排序方案)
-                _, suggestions, notes = Search.search(q, interactive=False, apply_suggestions=apply_suggestions)
+                try:
+                    _, suggestions, notes = Search.search(q, interactive=False, apply_suggestions=apply_suggestions)
+                except ValueError:
+                    # 語意／混合接受的查詢 (引號不成對、只有停用詞) 傳統搜尋可能不接受：
+                    # 結果已經顯示、使用者也勾了回饋，不要變成錯誤頁，直接用勾選的文件做 Rocchio
+                    if weighting not in MODEL_SCHEMES:
+                        raise
+                    suggestions, notes = {}, []
                 results, added = rocchio_rerank(q, suggestions, apply_suggestions, rel_ids, nonrel_ids)
             elif weighting in MODEL_SCHEMES:
                 # 語意：查詢字串原樣交給模型，沒有拼字建議與萬用字元展開
                 # 混合：BM25 部分照常斷詞，拼字建議與萬用字元說明也照常顯示 (套用建議只影響 BM25 部分)
-                suggestions, notes = {}, []
                 if weighting == HYBRID:
-                    try:
-                        _, suggestions, notes = Search.search(q, interactive=False, weighting="bm25",
-                                                              apply_suggestions=apply_suggestions)
-                    except ValueError as error:
-                        model_notice = (f"<div class='notice'>這個查詢無法用 BM25 計分 ({html.escape(str(error))})，"
+                    results, info = semantic.hybrid_with_info(q, search_top, apply_suggestions=apply_suggestions)
+                    suggestions, notes = info["suggestions"], info["notes"]
+                    if info["bm25_error"]:
+                        model_notice = (f"<div class='notice'>這個查詢無法用 BM25 計分 ({html.escape(info['bm25_error'])})，"
                                         f"這次只用語意排序。</div>")
-                results = model_search(q, weighting, search_top, apply_suggestions)
+                else:
+                    results, suggestions, notes = semantic.semantic_search(q, search_top), {}, []
                 if weighting == SEMANTIC and boolean_expression(q) is not None:
                     model_notice = ("<div class='notice'>語意檢索不支援布林、片語與萬用字元語法，查詢字串會原樣交給模型；"
                                     "要用這些語法請選「混合」或傳統方案。</div>")
@@ -340,7 +346,11 @@ class App:
         if cm != CLUSTER_OFF and results:
             if clustering.is_ready():
                 context_kwargs = {}
-                if cx == CONTEXT_QUERY:             # 只取查詢詞前後文分群：需要文件內文 (WARC 摘要資料)
+                if cx == CONTEXT_QUERY and weighting in MODEL_SCHEMES and not use_feedback:
+                    # 語意找到的文件常常不含查詢詞 (footwear → boots)，前後文分群會把它們全部丟掉
+                    parts.append("<div class='notice'>語意／混合排序的結果不一定含有查詢詞，前後文分群會漏掉這些文件，"
+                                 "這次改用整頁分群。</div>")
+                elif cx == CONTEXT_QUERY:           # 只取查詢詞前後文分群：需要文件內文 (WARC 摘要資料)
                     if self.store.ready:
                         # 前後文要用實際拿去計分的詞 (含是否套用拼字建議)；terms 含未套用的建議，只用來標示
                         scored = scoring_terms(q, suggestions, apply_suggestions)[0]
@@ -498,13 +508,6 @@ class App:
         return page(doc[0] or doc_id,
                     f"<p><a href='{html.escape(back)}'>← 回搜尋結果</a></p><h1>{html.escape(doc[0] or doc_id)}</h1>"
                     f"<div class='id sub'>{html.escape(doc_id)}</div>{cut}<div class='fulltext'>{highlight(text, terms)}</div>")
-
-
-def model_search(q, weighting, top, apply_suggestions=False):
-    """語意或混合排序，回傳 [(doc_id, 分數)]。apply_suggestions 只影響混合排序的 BM25 部分。"""
-    if weighting == SEMANTIC:
-        return semantic.semantic_search(q, top)
-    return semantic.hybrid(q, top, apply_suggestions=apply_suggestions)
 
 
 def cluster_signature(analysis):
