@@ -7,6 +7,7 @@
   - 排序方案：tfidf / tfidf-raw / bm25 (傳統)、語意 (模組 C，sentence-transformers)、
     混合 (α × BM25 + (1−α) × 語意)；語意與混合需要先執行 python SourceCode/semantic.py --build
   - 拼字/發音建議，點一下就套用
+  - 擴展詞建議 (模組 A 的 expand_terms)：從前幾篇結果找出常見的相關詞，點一下就加進查詢重搜
   - 結果摘要並標示查詢詞 (highlighting)，點標題可看全文 (同樣標示)
   - 結果分群 (模組 B)：對前 N 篇結果做 k-means / 階層式分群，左側欄顯示各群標籤與篇數，點一群只看該群；
     上方的 2D 散佈圖 (PCA) 每個點是一篇文件、顏色是所屬群，點一個點就打開該篇文件
@@ -17,6 +18,7 @@ import hashlib
 import html
 import threading
 import time
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
@@ -26,8 +28,8 @@ import feedback
 import semantic
 from docs import DocStore
 from analyzer import analyze, token_spans
-from config import (CLUSTER_METHOD, CLUSTER_TOP_N, DEFAULT_WEIGHTING, HYBRID_ALPHA, ROCCHIO_ALPHA, ROCCHIO_BETA,
-                    ROCCHIO_GAMMA, SEMANTIC_MODEL, TOP_K,
+from config import (CLUSTER_METHOD, CLUSTER_TOP_N, DEFAULT_WEIGHTING, EXPAND_TERMS_M, HYBRID_ALPHA, PRF_DOCS,
+                    ROCCHIO_ALPHA, ROCCHIO_BETA, ROCCHIO_GAMMA, SEMANTIC_MODEL, TOP_K,
                     WARC_FILE_PATH)
 
 SNIPPET_CHARS = 300
@@ -107,6 +109,27 @@ def scoring_terms(q, suggestions, apply_suggestions):
     return terms, None
 
 
+# ---------------------------------------------------------------- 擴展詞建議
+
+def expansion_suggestions(q, top_ids, get_text):
+    """擴展詞建議 [(詞幹, 顯示用的原文寫法)]，最多 EXPAND_TERMS_M 個。
+
+    用模組 A 的 expand_terms() 取前 PRF_DOCS 篇的高權重詞，網頁端再做兩件事：
+      - 濾掉數字、單一字母這類雜訊 (例如 7667、ý)，所以多要一些候選詞再篩
+      - 索引存的是詞幹 (sauc、ingredi)，從這幾篇的內文找出最常見的原文寫法 (sauce、ingredients)；
+        找不到 (WARC 還沒掃完) 就顯示詞幹
+    """
+    candidates = [term for term, _ in feedback.expand_terms(q, top_ids, m=EXPAND_TERMS_M * 4)
+                  if len(term) >= 3 and term.isascii() and term.isalpha()][:EXPAND_TERMS_M]
+    counts = {term: Counter() for term in candidates}
+    for doc_id in top_ids:
+        text = get_text(doc_id)
+        for start, end, stem in token_spans(text[:20_000] if text else ""):
+            if stem in counts:
+                counts[stem][text[start:end].lower()] += 1
+    return [(term, counts[term].most_common(1)[0][0] if counts[term] else term) for term in candidates]
+
+
 def rocchio_rerank(q, suggestions, apply_suggestions, rel_ids, nonrel_ids):
     """以 Rocchio 修正查詢向量後用 tfidf cosine 重查；布林查詢仍限制在符合運算式的文件內。
     回傳 (results, 新加入的詞 [(詞, 權重)])。"""
@@ -139,6 +162,7 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .snippet{margin-top:4px;word-break:break-word}mark{background:var(--mark);color:inherit;padding:0 2px;border-radius:3px}
 .fulltext{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;white-space:pre-wrap;word-break:break-word}
 .empty{color:var(--muted);padding:20px 0}
+.expand{font-size:14px;margin:8px 0;color:var(--muted)}.expand a{display:inline-block;margin:2px 4px 2px 0;padding:1px 10px;border:1px solid var(--line);border-radius:999px;background:var(--card)}
 .votes{margin-left:12px}.votes label{margin-right:8px;cursor:pointer;font-family:system-ui,sans-serif;font-size:14px}
 .votes input{vertical-align:middle;margin:0 3px 0 0}.fbbar{margin:10px 0}
 """
@@ -336,6 +360,16 @@ class App:
             else f"命中 {len(results):,} 篇"   # 語意對每篇都有分數，沒有「命中」的概念
         parts.append(f"<div class='meta'>{found}，{shown_text} · "
                      f"{mode} · {elapsed:.0f} ms</div>")
+        # 擴展詞建議：回饋模式已經由 Rocchio 自動加詞；布林查詢加一個詞會改變運算式的意思，都不顯示
+        if results and not use_feedback and Search.parse_boolean_query(q) is None:
+            get_text = (lambda d: (self.store.get(d) or (None, ""))[1]) if self.store.ready else (lambda d: "")
+            words = expansion_suggestions(q, [doc_id for doc_id, _ in results[:PRF_DOCS]], get_text)
+            if words:
+                links = "".join(
+                    f"<a href='{html.escape(self.view_url(f'{q} {word}', weighting, top, cm, k, cx=cx))}' "
+                    f"title='加入「{html.escape(word, quote=True)}」重新搜尋'>+ {html.escape(word)}</a>"
+                    for _, word in words)
+                parts.append(f"<div class='expand'>相關詞建議 (取自前 {min(PRF_DOCS, len(results))} 篇)：{links}</div>")
         parts.append(no_structure_notice)
         if not results:
             parts.append("<div class='empty'>找不到符合的搜尋結果。</div>")
