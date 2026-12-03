@@ -5,17 +5,20 @@
     向量 (已 L2 正規化) 存成 SEMANTIC_VECTORS_PATH，doc ID 順序存成 SEMANTIC_IDS_PATH。
     沒有內文的文件存零向量，語意分數即為 0。
 查詢：semantic_search(query, k) -> [(doc_id, cosine 分數)]
+混合：hybrid(query, k, alpha) -> [(doc_id, α × BM25 + (1−α) × 語意)]，兩邊分數先各自正規化到 0~1
+實驗：METHODS 給 D 的 Methods.py 載入 (RunExperiments.py / Pooling.py 加 --plugins semantic)
 """
 import argparse
 import os
 import time
+from functools import lru_cache
 
 import numpy as np
 
-from config import (SEMANTIC_BATCH_SIZE, SEMANTIC_BODY_WORDS, SEMANTIC_IDS_PATH, SEMANTIC_MODEL,
+from config import (HYBRID_ALPHA, HYBRID_POOL, HYBRID_SWEEP, SEMANTIC_BATCH_SIZE, SEMANTIC_BODY_WORDS, SEMANTIC_IDS_PATH, SEMANTIC_MODEL,
                     SEMANTIC_VECTORS_PATH, WARC_FILE_PATH)
 
-_state = {"model": None, "vectors": None, "doc_ids": None}
+_state = {"model": None, "vectors": None, "doc_ids": None, "rows": None}
 
 
 def _model():
@@ -38,6 +41,7 @@ def load_vectors():
             raise ValueError(f"語意向量檔與 doc ID 檔不一致 (向量 {vectors.shape}、ID {len(doc_ids)} 筆)，"
                              f"請重新執行 python semantic.py --build")
         _state["doc_ids"], _state["vectors"] = doc_ids, vectors
+        _state["rows"] = {d: i for i, d in enumerate(doc_ids)}
     return _state["vectors"], _state["doc_ids"]
 
 
@@ -45,16 +49,111 @@ def encode_query(query):
     return _model().encode([query], normalize_embeddings=True)[0].astype(np.float32)
 
 
+@lru_cache(maxsize=64)
+def _cached_query_vector(query):
+    """同一個查詢在實驗中會被 semantic、hybrid、hybrid-0.x 重複用到，編碼一次就好 (回傳值不要修改)。"""
+    return encode_query(query)
+
+
+def _semantic_scores(query):
+    """全部文件的 cosine 分數 (numpy 陣列，順序同 doc_ids)。"""
+    vectors, doc_ids = load_vectors()
+    return vectors @ _cached_query_vector(query), doc_ids
+
+
+def _top_indices(scores, k):
+    """分數最高的 k 個索引，高到低。"""
+    k = min(k, len(scores))
+    if k <= 0:
+        return np.array([], dtype=int)
+    top = np.argpartition(-scores, k - 1)[:k]
+    return top[np.argsort(-scores[top], kind="stable")]
+
+
 def semantic_search(query, k=10):
     """query 是原始查詢字串（不經 analyzer）。回傳 [(doc_id, cosine 分數)]，分數高到低。"""
     if not query.strip() or k <= 0:
         return []
-    vectors, doc_ids = load_vectors()
-    scores = vectors @ encode_query(query)
-    k = min(k, len(scores))
-    top = np.argpartition(-scores, k - 1)[:k]
-    top = top[np.argsort(-scores[top])]
-    return [(doc_ids[i], float(scores[i])) for i in top]
+    scores, doc_ids = _semantic_scores(query)
+    return [(doc_ids[i], float(scores[i])) for i in _top_indices(scores, k)]
+
+
+# ---------------------------------------------------------------- 混合排序
+
+def _normalize(score, floor, ceiling):
+    """min-max 正規化到 0~1：ceiling (第 1 名) → 1，floor (第 HYBRID_POOL 名) → 0，更低的截成 0。"""
+    if ceiling <= floor:
+        return 1.0 if score >= ceiling else 0.0
+    return min(1.0, max(0.0, (score - floor) / (ceiling - floor)))
+
+
+@lru_cache(maxsize=64)
+def _hybrid_parts(query):
+    """回傳 [(doc_id, 正規化 BM25, 正規化語意)]：候選集 = BM25 前 HYBRID_POOL 名 ∪ 語意前 HYBRID_POOL 名。
+
+    兩邊的分數尺度不同 (BM25 沒有上限、cosine 約 -0.2~0.8)，所以各自用「第 1 名 → 1、第 HYBRID_POOL 名 → 0」
+    正規化後再加權。只出現在一邊的文件，另一邊也用它的實際分數計算 (BM25 沒有命中任何查詢詞就是 0)。
+    布林查詢 (AND / OR / NOT、片語) 只保留符合布林條件的文件。
+    """
+    import Search
+    if not Search.doc_lengths:
+        Search.load_index()
+
+    try:
+        bm25_ranked, _, _ = Search.search(query, interactive=False, weighting="bm25", top_k=HYBRID_POOL)
+    except ValueError:      # 查詢只有停用詞或符號：BM25 沒有分數，只剩語意
+        bm25_ranked = []
+    bm25 = dict(bm25_ranked)
+    if bm25_ranked:
+        bm25_ceiling = bm25_ranked[0][1]
+        bm25_floor = bm25_ranked[HYBRID_POOL - 1][1] if len(bm25_ranked) >= HYBRID_POOL else 0.0
+    else:
+        bm25_ceiling = bm25_floor = 0.0
+
+    scores, doc_ids = _semantic_scores(query)
+    rows = _state["rows"]
+    if Search.parse_boolean_query(query) is not None:
+        allowed = np.full(len(scores), -np.inf, dtype=np.float32)
+        keep = [rows[d] for d in bm25 if d in rows]
+        allowed[keep] = scores[keep]
+        scores = allowed
+    top = _top_indices(scores, HYBRID_POOL)
+    top = top[np.isfinite(scores[top])]
+    sem_ceiling = float(scores[top[0]]) if len(top) else 0.0
+    sem_floor = float(scores[top[-1]]) if len(top) >= HYBRID_POOL else 0.0
+
+    candidates = list(dict.fromkeys([d for d, _ in bm25_ranked[:HYBRID_POOL]] + [doc_ids[i] for i in top]))
+    parts = []
+    for doc_id in candidates:
+        bm25_norm = _normalize(bm25.get(doc_id, 0.0), bm25_floor, bm25_ceiling) if bm25_ranked else 0.0
+        row = rows.get(doc_id)
+        sem_score = float(scores[row]) if row is not None and np.isfinite(scores[row]) else 0.0
+        sem_norm = _normalize(sem_score, sem_floor, sem_ceiling) if len(top) else 0.0
+        parts.append((doc_id, bm25_norm, sem_norm))
+    return parts
+
+
+def hybrid(query, k=10, alpha=None):
+    """混合排序：α × BM25 + (1−α) × 語意 (兩者已正規化到 0~1)。alpha 預設 config.HYBRID_ALPHA。
+    回傳 [(doc_id, 混合分數)]，分數高到低；最多回傳候選集的篇數 (約 HYBRID_POOL ~ 2×HYBRID_POOL)。"""
+    alpha = HYBRID_ALPHA if alpha is None else alpha
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError(f"alpha 必須在 0~1 之間：{alpha}")
+    if not query.strip() or k <= 0:
+        return []
+    combined = [(doc_id, alpha * b + (1 - alpha) * s) for doc_id, b, s in _hybrid_parts(query)]
+    combined.sort(key=lambda item: item[1], reverse=True)
+    return combined[:k]
+
+
+def _hybrid_with_alpha(alpha):
+    return lambda query, k: hybrid(query, k, alpha)
+
+
+# 給 D 的 Methods.py 載入：python SourceCode/RunExperiments.py --plugins semantic
+# hybrid 用 config 的 HYBRID_ALPHA；hybrid-0.x 是固定 α 的版本，用來比較哪個 α 最好
+METHODS = {"semantic": semantic_search, "hybrid": hybrid}
+METHODS.update({f"hybrid-{alpha:g}": _hybrid_with_alpha(alpha) for alpha in HYBRID_SWEEP})
 
 
 # ---------------------------------------------------------------- 離線編碼
@@ -112,11 +211,15 @@ if __name__ == "__main__":
     parser.add_argument("--build", action="store_true", help="編碼全部文件並存檔")
     parser.add_argument("query", nargs="*", help="查詢字串 (不加 --build 時)")
     parser.add_argument("--top", type=int, default=10)
+    parser.add_argument("--hybrid", action="store_true", help="用混合排序 (BM25 + 語意)")
+    parser.add_argument("--alpha", type=float, default=None, help=f"混合排序的 BM25 權重 (預設 {HYBRID_ALPHA})")
     args = parser.parse_args()
     if args.build:
         build()
     elif args.query:
-        for rank, (doc_id, score) in enumerate(semantic_search(" ".join(args.query), args.top), 1):
+        query = " ".join(args.query)
+        ranked = hybrid(query, args.top, args.alpha) if args.hybrid else semantic_search(query, args.top)
+        for rank, (doc_id, score) in enumerate(ranked, 1):
             print(f"{rank:>3}. {doc_id}  {score:.4f}")
     else:
         parser.print_help()

@@ -68,3 +68,8 @@ SEMANTIC_BODY_WORDS = 200  # 每篇取標題 + 內文前幾個字編碼
 SEMANTIC_BATCH_SIZE = 64
 SEMANTIC_VECTORS_PATH = os.path.join(BASE_DIR, "semantic_vectors.npy")   # 文件向量 (已正規化)，不進 git
 SEMANTIC_IDS_PATH = os.path.join(BASE_DIR, "semantic_doc_ids.txt")       # 向量列順序對應的 doc ID，不進 git
+
+# 混合排序：hybrid = α × BM25 + (1−α) × 語意，兩邊分數先各自 min-max 正規化到 0~1
+HYBRID_ALPHA = 0.5   # BM25 的權重 (0 = 純語意、1 = 純 BM25)；暫定值，有 qrels 後比較 hybrid-0.x 再調
+HYBRID_POOL = 100    # 候選集 = BM25 前 HYBRID_POOL 名 ∪ 語意前 HYBRID_POOL 名；各自第 HYBRID_POOL 名的分數當正規化下限
+HYBRID_SWEEP = (0.1, 0.3, 0.5, 0.7, 0.9)   # 實驗用：另外註冊成 hybrid-0.1、hybrid-0.3 ... 一次比較
