@@ -29,15 +29,29 @@ class SemanticUnavailable(RuntimeError):
 
 _state = {"model": None, "model_error": None, "vectors": None, "doc_ids": None, "rows": None}
 # 網頁啟動時背景執行緒會預載，同時可能有請求進來：載入要加鎖，避免載兩次或讀到載一半的狀態
-_load_lock = threading.Lock()
+# 模型與向量各用一把鎖：第一次下載模型可能很久，不要連只需要向量的部分 (例如混合排序的布林過濾前置) 也一起卡住
+_model_lock = threading.Lock()
+_vectors_lock = threading.Lock()
 
 
 def _model():
-    with _load_lock:
+    with _model_lock:
         return _load_model()
 
 
 MODEL_RETRY_SECONDS = 60    # 暫時性的載入失敗 (例如網路還沒連上) 過多久可以再試
+
+
+def _model_in_cache():
+    """本機是否已有模型檔 (本機資料夾，或 Hugging Face 快取裡有 modules.json)。"""
+    if os.path.isdir(SEMANTIC_MODEL):
+        return True
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        return False
+    repo_id = SEMANTIC_MODEL if "/" in SEMANTIC_MODEL else f"sentence-transformers/{SEMANTIC_MODEL}"
+    return isinstance(try_to_load_from_cache(repo_id, "modules.json"), str)
 
 
 def _load_model():
@@ -47,7 +61,8 @@ def _load_model():
     if failure is not None:
         error, permanent, failed_at = failure
         if permanent or time.monotonic() - failed_at < MODEL_RETRY_SECONDS:
-            raise error
+            # 每次丟新的例外：重複丟同一個物件會讓它的 traceback 一直累積這次請求的呼叫紀錄
+            raise SemanticUnavailable(str(error)) from error.__cause__
         _state["model_error"] = None
     if _state["model"] is not None:
         return _state["model"]
@@ -63,13 +78,20 @@ def _load_model():
     try:    # 先用電腦裡已下載的模型，不上網檢查新版本 (demo 現場沒網路也不會卡住)
         _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu", local_files_only=True)
         return _state["model"]
-    except TypeError as error:  # 只有這一行的 TypeError 代表 2.3 版以前沒有 local_files_only 參數
-        fail(f"sentence-transformers 版本太舊 ({error})，請執行 pip install -U \"sentence-transformers>=2.3\"", error, True)
-    except OSError:             # 本機找不到模型 (第一次執行)：往下上網下載
-        pass
+    except TypeError as error:
+        if "local_files_only" in str(error):    # 2.3 版以前沒有這個參數
+            fail(f"sentence-transformers 版本太舊 ({error})，請執行 pip install -U \"sentence-transformers>=2.3\"",
+                 error, True)
+        fail(f"模型 {SEMANTIC_MODEL} 載入失敗 ({type(error).__name__}: {error})；"
+             f"可能是 torch／transformers 版本不相容，{MODEL_RETRY_SECONDS} 秒後會再試", error, False)
+    except OSError as error:
+        if _model_in_cache():   # 本機有模型卻載入失敗：快取損毀，不要當成沒下載而上網
+            fail(f"本機的模型 {SEMANTIC_MODEL} 載入失敗 ({error})，快取可能損毀，"
+                 f"請刪除 Hugging Face 快取中的這個模型，{MODEL_RETRY_SECONDS} 秒後會再試", error, False)
+        # 本機確實沒有模型 (第一次執行)：往下上網下載
     except Exception as error:  # 快取損毀、torch／transformers 不相容等
         fail(f"模型 {SEMANTIC_MODEL} 載入失敗 ({type(error).__name__}: {error})；"
-             f"快取損毀時請刪除 Hugging Face 快取，{MODEL_RETRY_SECONDS} 秒後會再試", error, False)
+             f"{MODEL_RETRY_SECONDS} 秒後會再試", error, False)
     print(f"本機沒有模型 {SEMANTIC_MODEL}，從 Hugging Face 下載 (只有第一次需要)…")
     try:
         _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu")
@@ -81,7 +103,7 @@ def _load_model():
 
 def load_vectors():
     """載入預先算好的文件向量；semantic_search 第一次呼叫時會自動載入。"""
-    with _load_lock:
+    with _vectors_lock:
         try:
             return _load_vectors()
         except SemanticUnavailable:
