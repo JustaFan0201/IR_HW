@@ -302,6 +302,8 @@ class App:
                 if weighting == HYBRID:
                     results, info = semantic.hybrid_with_info(q, search_top, apply_suggestions=apply_suggestions)
                     suggestions, notes = info["suggestions"], info["notes"]
+                    if info["boolean_error"]:       # 布林查詢無法計分：和傳統方案一樣視為查詢錯誤
+                        return f"<div class='notice'>查詢錯誤：{html.escape(info['bm25_error'])}</div>"
                     if info["bm25_error"]:
                         model_notice = (f"<div class='notice'>這個查詢無法用 BM25 計分 ({html.escape(info['bm25_error'])})，"
                                         f"這次只用語意排序。</div>")
@@ -316,10 +318,8 @@ class App:
                     top_k=search_top, apply_suggestions=apply_suggestions)
         except ValueError as error:
             return f"<div class='notice'>查詢錯誤：{html.escape(str(error))}</div>"
-        except (OSError, ImportError) as error:    # 沒有語意向量檔、模型下載失敗 (沒網路) 或沒裝 sentence-transformers
-            return (f"<div class='notice'>語意檢索無法使用：{html.escape(str(error))}"
-                    f"<br>請確認已執行 <code>python SourceCode/semantic.py --build</code>，且模型已下載 (第一次需要網路)；"
-                    f"或改選傳統方案。</div>")
+        except semantic.SemanticUnavailable as error:   # 向量檔、模型或套件的問題 (訊息裡有處理方式)
+            return f"<div class='notice'>語意檢索無法使用：{html.escape(str(error))}<br>其他排序方案仍可使用。</div>"
         elapsed = (time.perf_counter() - started) * 1000
 
         parts = [model_notice]
@@ -580,7 +580,7 @@ if __name__ == "__main__":
             semantic.load_vectors()
             semantic.encode_query("warm up")
             print(f"語意模型與文件向量載入完成 ({time.perf_counter() - started:.1f} 秒)")
-        except (OSError, ValueError, ImportError) as error:     # OSError 含找不到向量檔、模型下載失敗
+        except Exception as error:      # 預載只負責提示，任何錯誤都不該讓執行緒帶著 traceback 結束
             print(f"[提醒] 語意檢索無法使用 ({error})，網頁的「語意／混合」會顯示錯誤，其他方案不受影響。")
     threading.Thread(target=preload_semantic, daemon=True).start()
 
