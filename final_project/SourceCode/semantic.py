@@ -10,18 +10,28 @@
 """
 import argparse
 import os
+import threading
 import time
 from functools import lru_cache
 
 import numpy as np
 
+import Search
+
 from config import (HYBRID_ALPHA, HYBRID_POOL, HYBRID_SWEEP, SEMANTIC_BATCH_SIZE, SEMANTIC_BODY_WORDS, SEMANTIC_IDS_PATH, SEMANTIC_MODEL,
                     SEMANTIC_VECTORS_PATH, WARC_FILE_PATH)
 
 _state = {"model": None, "vectors": None, "doc_ids": None, "rows": None}
+# 網頁啟動時背景執行緒會預載，同時可能有請求進來：載入要加鎖，避免載兩次或讀到載一半的狀態
+_load_lock = threading.Lock()
 
 
 def _model():
+    with _load_lock:
+        return _load_model()
+
+
+def _load_model():
     if _state["model"] is None:
         from sentence_transformers import SentenceTransformer
         try:    # 先用電腦裡已下載的模型，不上網檢查新版本 (demo 現場沒網路也不會卡住)
@@ -34,6 +44,11 @@ def _model():
 
 def load_vectors():
     """載入預先算好的文件向量；semantic_search 第一次呼叫時會自動載入。"""
+    with _load_lock:
+        return _load_vectors()
+
+
+def _load_vectors():
     if _state["vectors"] is None:
         if not (os.path.exists(SEMANTIC_VECTORS_PATH) and os.path.exists(SEMANTIC_IDS_PATH)):
             raise FileNotFoundError(f"找不到語意向量檔 {SEMANTIC_VECTORS_PATH}，請先執行 python semantic.py --build")
@@ -44,8 +59,8 @@ def load_vectors():
         if vectors.ndim != 2 or len(doc_ids) != vectors.shape[0]:
             raise ValueError(f"語意向量檔與 doc ID 檔不一致 (向量 {vectors.shape}、ID {len(doc_ids)} 筆)，"
                              f"請重新執行 python semantic.py --build")
-        _state["doc_ids"], _state["vectors"] = doc_ids, vectors
         _state["rows"] = {d: i for i, d in enumerate(doc_ids)}
+        _state["doc_ids"], _state["vectors"] = doc_ids, vectors      # vectors 最後設定：不是 None 就代表全部載好
     return _state["vectors"], _state["doc_ids"]
 
 
@@ -91,20 +106,29 @@ def _normalize(score, floor, ceiling):
     return min(1.0, max(0.0, (score - floor) / (ceiling - floor)))
 
 
+def _is_boolean(query):
+    """是否為布林／片語／萬用字元查詢；語法錯誤 (例如引號不成對) 視為一般查詢，字串原樣交給模型。"""
+    try:
+        return Search.parse_boolean_query(query) is not None
+    except ValueError:
+        return False
+
+
 @lru_cache(maxsize=64)
-def _hybrid_parts(query):
+def _hybrid_parts(query, apply_suggestions=False):
     """回傳 [(doc_id, 正規化 BM25, 正規化語意)]：候選集 = BM25 前 HYBRID_POOL 名 ∪ 語意前 HYBRID_POOL 名。
 
     兩邊的分數尺度不同 (BM25 沒有上限、cosine 約 -0.2~0.8)，所以各自用「第 1 名 → 1、第 HYBRID_POOL 名 → 0」
     正規化後再加權。只出現在一邊的文件，另一邊也用它的實際分數計算 (BM25 沒有命中任何查詢詞就是 0)。
     布林查詢 (AND / OR / NOT、片語) 只保留符合布林條件的文件。
+    apply_suggestions=True 時 BM25 部分套用拼字建議 (同 Search.search)；語意部分用原字串 (模型對拼錯字較不敏感)。
     """
-    import Search
     if not Search.doc_lengths:
         Search.load_index()
 
     try:
-        bm25_ranked, _, _ = Search.search(query, interactive=False, weighting="bm25", top_k=HYBRID_POOL)
+        bm25_ranked, _, _ = Search.search(query, interactive=False, weighting="bm25", top_k=HYBRID_POOL,
+                                          apply_suggestions=apply_suggestions)
     except ValueError:      # 查詢只有停用詞或符號：BM25 沒有分數，只剩語意
         bm25_ranked = []
     bm25 = dict(bm25_ranked)
@@ -116,7 +140,7 @@ def _hybrid_parts(query):
 
     scores, doc_ids = _semantic_scores(query)
     rows = _state["rows"]
-    if Search.parse_boolean_query(query) is not None:
+    if _is_boolean(query):           # 布林條件沒有符合的文件時結果就是空的
         allowed = np.full(len(scores), -np.inf, dtype=np.float32)
         keep = [rows[d] for d in bm25 if d in rows]
         allowed[keep] = scores[keep]
@@ -137,7 +161,7 @@ def _hybrid_parts(query):
     return parts
 
 
-def hybrid(query, k=10, alpha=None):
+def hybrid(query, k=10, alpha=None, apply_suggestions=False):
     """混合排序：α × BM25 + (1−α) × 語意 (兩者已正規化到 0~1)。alpha 預設 config.HYBRID_ALPHA。
     回傳 [(doc_id, 混合分數)]，分數高到低；最多回傳候選集的篇數 (約 HYBRID_POOL ~ 2×HYBRID_POOL)。"""
     alpha = HYBRID_ALPHA if alpha is None else alpha
@@ -145,7 +169,7 @@ def hybrid(query, k=10, alpha=None):
         raise ValueError(f"alpha 必須在 0~1 之間：{alpha}")
     if not query.strip() or k <= 0:
         return []
-    combined = [(doc_id, alpha * b + (1 - alpha) * s) for doc_id, b, s in _hybrid_parts(query)]
+    combined = [(doc_id, alpha * b + (1 - alpha) * s) for doc_id, b, s in _hybrid_parts(query, apply_suggestions)]
     combined.sort(key=lambda item: item[1], reverse=True)
     return combined[:k]
 
@@ -171,7 +195,6 @@ def doc_text(title, body):
 
 
 def build():
-    import Search
     from docs import html_to_text, iter_responses
 
     Search.load_index()
