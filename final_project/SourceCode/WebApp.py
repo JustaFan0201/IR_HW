@@ -392,7 +392,9 @@ class App:
         parts.append(f"<div class='meta'>{found}，{shown_text} · "
                      f"{mode} · {elapsed:.0f} ms</div>")
         # 擴展詞建議：回饋模式已經由 Rocchio 自動加詞；布林查詢加一個詞會改變運算式的意思，都不顯示
-        if results and not use_feedback and boolean_expression(q) is None:
+        # 語意／混合排序的查詢字串會原樣交給模型：WARC 還沒掃完時建議詞只能顯示詞幹 (sauc)，加進去會變成非英文，先不顯示
+        model_query = weighting in MODEL_SCHEMES and not use_feedback
+        if results and not use_feedback and boolean_expression(q) is None and (self.store.ready or not model_query):
             get_text = (lambda d: (self.store.get(d) or (None, ""))[1]) if self.store.ready else (lambda d: "")
             # 選了某一群時，建議詞取自該群 (與畫面上的文件一致)
             source_ids = shown[:PRF_DOCS] if selected is not None else [doc_id for doc_id, _ in results[:PRF_DOCS]]
