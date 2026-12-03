@@ -21,7 +21,7 @@ import Search
 from config import (HYBRID_ALPHA, HYBRID_POOL, HYBRID_SWEEP, SEMANTIC_BATCH_SIZE, SEMANTIC_BODY_WORDS, SEMANTIC_IDS_PATH, SEMANTIC_MODEL,
                     SEMANTIC_VECTORS_PATH, WARC_FILE_PATH)
 
-_state = {"model": None, "vectors": None, "doc_ids": None, "rows": None}
+_state = {"model": None, "model_error": None, "vectors": None, "doc_ids": None, "rows": None}
 # 網頁啟動時背景執行緒會預載，同時可能有請求進來：載入要加鎖，避免載兩次或讀到載一半的狀態
 _load_lock = threading.Lock()
 
@@ -32,13 +32,24 @@ def _model():
 
 
 def _load_model():
+    # 載入失敗過就直接丟同一個錯誤：不要每個請求都在鎖上重試、卡到網路逾時 (要重試請重新啟動)
+    if _state["model_error"] is not None:
+        raise _state["model_error"]
     if _state["model"] is None:
         from sentence_transformers import SentenceTransformer
-        try:    # 先用電腦裡已下載的模型，不上網檢查新版本 (demo 現場沒網路也不會卡住)
-            _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu", local_files_only=True)
-        except Exception:   # 還沒下載過 (第一次執行)：上網下載
-            print(f"本機沒有模型 {SEMANTIC_MODEL}，從 Hugging Face 下載 (只有第一次需要)…")
-            _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu")
+        try:
+            try:    # 先用電腦裡已下載的模型，不上網檢查新版本 (demo 現場沒網路也不會卡住)
+                _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu", local_files_only=True)
+            except OSError:     # 本機找不到模型 (第一次執行)：上網下載；其他錯誤 (例如版本太舊) 直接往外丟
+                print(f"本機沒有模型 {SEMANTIC_MODEL}，從 Hugging Face 下載 (只有第一次需要)…")
+                _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu")
+        except TypeError as error:   # 2.3 版以前沒有 local_files_only 參數
+            _state["model_error"] = ImportError(f"sentence-transformers 版本太舊 ({error})，"
+                                                f"請執行 pip install -U \"sentence-transformers>=2.3\"")
+            raise _state["model_error"] from error
+        except Exception as error:
+            _state["model_error"] = error
+            raise
     return _state["model"]
 
 
@@ -116,7 +127,8 @@ def _is_boolean(query):
 
 @lru_cache(maxsize=64)
 def _hybrid_parts(query, apply_suggestions=False):
-    """回傳 [(doc_id, 正規化 BM25, 正規化語意)]：候選集 = BM25 前 HYBRID_POOL 名 ∪ 語意前 HYBRID_POOL 名。
+    """回傳 (parts, info)。parts = [(doc_id, 正規化 BM25, 正規化語意)]，候選集 = BM25 前 HYBRID_POOL 名 ∪ 語意前 HYBRID_POOL 名；
+    info = {"suggestions", "notes", "bm25_error"}：BM25 部分的拼字建議、萬用字元說明、無法計分的原因 (網頁顯示用)。
 
     兩邊的分數尺度不同 (BM25 沒有上限、cosine 約 -0.2~0.8)，所以各自用「第 1 名 → 1、第 HYBRID_POOL 名 → 0」
     正規化後再加權。只出現在一邊的文件，另一邊也用它的實際分數計算 (BM25 沒有命中任何查詢詞就是 0)。
@@ -126,11 +138,12 @@ def _hybrid_parts(query, apply_suggestions=False):
     if not Search.doc_lengths:
         Search.load_index()
 
+    info = {"suggestions": {}, "notes": [], "bm25_error": None}
     try:
-        bm25_ranked, _, _ = Search.search(query, interactive=False, weighting="bm25", top_k=HYBRID_POOL,
-                                          apply_suggestions=apply_suggestions)
-    except ValueError:      # 查詢只有停用詞或符號：BM25 沒有分數，只剩語意
-        bm25_ranked = []
+        bm25_ranked, info["suggestions"], info["notes"] = Search.search(
+            query, interactive=False, weighting="bm25", top_k=HYBRID_POOL, apply_suggestions=apply_suggestions)
+    except ValueError as error:     # 只有停用詞、引號不成對、只有 NOT 等：BM25 沒有分數，只剩語意
+        bm25_ranked, info["bm25_error"] = [], str(error)
     bm25 = dict(bm25_ranked)
     if bm25_ranked:
         bm25_ceiling = bm25_ranked[0][1]
@@ -140,7 +153,9 @@ def _hybrid_parts(query, apply_suggestions=False):
 
     scores, doc_ids = _semantic_scores(query)
     rows = _state["rows"]
-    if _is_boolean(query):           # 布林條件沒有符合的文件時結果就是空的
+    # 布林條件只在 BM25 成功算出符合的文件時套用 (沒有符合的文件時結果就是空的)；
+    # BM25 無法計分 (例如只有 NOT) 時沒有可用的條件，退回純語意
+    if info["bm25_error"] is None and _is_boolean(query):
         allowed = np.full(len(scores), -np.inf, dtype=np.float32)
         keep = [rows[d] for d in bm25 if d in rows]
         allowed[keep] = scores[keep]
@@ -148,7 +163,7 @@ def _hybrid_parts(query, apply_suggestions=False):
     top = _top_indices(scores, HYBRID_POOL)
     top = top[np.isfinite(scores[top])]
     sem_ceiling = float(scores[top[0]]) if len(top) else 0.0
-    sem_floor = float(scores[top[-1]]) if len(top) >= HYBRID_POOL else 0.0
+    sem_floor = float(scores[top[-1]]) if len(top) else 0.0    # 布林過濾後不足 HYBRID_POOL 篇時就是剩下的最低分
 
     candidates = list(dict.fromkeys([d for d, _ in bm25_ranked[:HYBRID_POOL]] + [doc_ids[i] for i in top]))
     parts = []
@@ -158,20 +173,26 @@ def _hybrid_parts(query, apply_suggestions=False):
         sem_score = float(scores[row]) if row is not None and np.isfinite(scores[row]) else 0.0
         sem_norm = _normalize(sem_score, sem_floor, sem_ceiling) if len(top) else 0.0
         parts.append((doc_id, bm25_norm, sem_norm))
-    return parts
+    return parts, info
+
+
+def hybrid_with_info(query, k=10, alpha=None, apply_suggestions=False):
+    """同 hybrid()，另外回傳 BM25 部分的 info (拼字建議、萬用字元說明、無法計分的原因)，網頁不必再跑一次 BM25。"""
+    alpha = HYBRID_ALPHA if alpha is None else alpha
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError(f"alpha 必須在 0~1 之間：{alpha}")
+    if not query.strip() or k <= 0:
+        return [], {"suggestions": {}, "notes": [], "bm25_error": None}
+    parts, info = _hybrid_parts(query, apply_suggestions)
+    combined = [(doc_id, alpha * b + (1 - alpha) * s) for doc_id, b, s in parts]
+    combined.sort(key=lambda item: item[1], reverse=True)
+    return combined[:k], info
 
 
 def hybrid(query, k=10, alpha=None, apply_suggestions=False):
     """混合排序：α × BM25 + (1−α) × 語意 (兩者已正規化到 0~1)。alpha 預設 config.HYBRID_ALPHA。
     回傳 [(doc_id, 混合分數)]，分數高到低；最多回傳候選集的篇數 (約 HYBRID_POOL ~ 2×HYBRID_POOL)。"""
-    alpha = HYBRID_ALPHA if alpha is None else alpha
-    if not 0.0 <= alpha <= 1.0:
-        raise ValueError(f"alpha 必須在 0~1 之間：{alpha}")
-    if not query.strip() or k <= 0:
-        return []
-    combined = [(doc_id, alpha * b + (1 - alpha) * s) for doc_id, b, s in _hybrid_parts(query, apply_suggestions)]
-    combined.sort(key=lambda item: item[1], reverse=True)
-    return combined[:k]
+    return hybrid_with_info(query, k, alpha, apply_suggestions)[0]
 
 
 def _hybrid_with_alpha(alpha):

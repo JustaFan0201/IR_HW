@@ -1,4 +1,4 @@
 nltk
 numpy
 scipy
-sentence-transformers
+sentence-transformers>=2.3
