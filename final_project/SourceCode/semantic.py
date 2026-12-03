@@ -9,6 +9,7 @@
 實驗：METHODS 給 D 的 Methods.py 載入 (RunExperiments.py / Pooling.py 加 --plugins semantic)
 """
 import argparse
+import copy
 import os
 import threading
 import time
@@ -20,6 +21,11 @@ import Search
 
 from config import (HYBRID_ALPHA, HYBRID_POOL, HYBRID_SWEEP, SEMANTIC_BATCH_SIZE, SEMANTIC_BODY_WORDS, SEMANTIC_IDS_PATH, SEMANTIC_MODEL,
                     SEMANTIC_VECTORS_PATH, WARC_FILE_PATH)
+
+class SemanticUnavailable(RuntimeError):
+    """語意檢索無法使用 (沒有向量檔、向量檔損毀或不一致、模型載入失敗、套件沒裝或太舊)。
+    訊息裡寫了怎麼處理；網頁攔這一種就能顯示「語意檢索無法使用」，不會和查詢語法錯誤混在一起。"""
+
 
 _state = {"model": None, "model_error": None, "vectors": None, "doc_ids": None, "rows": None}
 # 網頁啟動時背景執行緒會預載，同時可能有請求進來：載入要加鎖，避免載兩次或讀到載一半的狀態
@@ -36,40 +42,52 @@ def _load_model():
     if _state["model_error"] is not None:
         raise _state["model_error"]
     if _state["model"] is None:
-        from sentence_transformers import SentenceTransformer
         try:
+            from sentence_transformers import SentenceTransformer
             try:    # 先用電腦裡已下載的模型，不上網檢查新版本 (demo 現場沒網路也不會卡住)
                 _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu", local_files_only=True)
             except OSError:     # 本機找不到模型 (第一次執行)：上網下載；其他錯誤 (例如版本太舊) 直接往外丟
                 print(f"本機沒有模型 {SEMANTIC_MODEL}，從 Hugging Face 下載 (只有第一次需要)…")
                 _state["model"] = SentenceTransformer(SEMANTIC_MODEL, device="cpu")
-        except TypeError as error:   # 2.3 版以前沒有 local_files_only 參數
-            _state["model_error"] = ImportError(f"sentence-transformers 版本太舊 ({error})，"
-                                                f"請執行 pip install -U \"sentence-transformers>=2.3\"")
+        except ImportError as error:
+            _state["model_error"] = SemanticUnavailable(
+                f"沒有安裝 sentence-transformers ({error})，請執行 pip install -r requirements.txt")
             raise _state["model_error"] from error
-        except Exception as error:
-            _state["model_error"] = error
-            raise
+        except TypeError as error:   # 2.3 版以前沒有 local_files_only 參數
+            _state["model_error"] = SemanticUnavailable(
+                f"sentence-transformers 版本太舊 ({error})，請執行 pip install -U \"sentence-transformers>=2.3\"")
+            raise _state["model_error"] from error
+        except Exception as error:   # 下載失敗 (沒網路)、快取損毀等
+            _state["model_error"] = SemanticUnavailable(
+                f"模型 {SEMANTIC_MODEL} 載入失敗 ({type(error).__name__}: {error})；"
+                f"第一次使用需要網路下載，快取損毀時請刪除 Hugging Face 快取後重新啟動")
+            raise _state["model_error"] from error
     return _state["model"]
 
 
 def load_vectors():
     """載入預先算好的文件向量；semantic_search 第一次呼叫時會自動載入。"""
     with _load_lock:
-        return _load_vectors()
+        try:
+            return _load_vectors()
+        except SemanticUnavailable:
+            raise
+        except Exception as error:      # np.load 讀到損毀的檔案等
+            raise SemanticUnavailable(f"語意向量檔讀取失敗 ({type(error).__name__}: {error})，"
+                                      f"請重新執行 python SourceCode/semantic.py --build") from error
 
 
 def _load_vectors():
     if _state["vectors"] is None:
         if not (os.path.exists(SEMANTIC_VECTORS_PATH) and os.path.exists(SEMANTIC_IDS_PATH)):
-            raise FileNotFoundError(f"找不到語意向量檔 {SEMANTIC_VECTORS_PATH}，請先執行 python semantic.py --build")
+            raise SemanticUnavailable(f"找不到語意向量檔 {SEMANTIC_VECTORS_PATH}，請先執行 python SourceCode/semantic.py --build")
         with open(SEMANTIC_IDS_PATH, encoding="utf-8") as f:
             doc_ids = [line.rstrip("\n") for line in f]
         vectors = np.load(SEMANTIC_VECTORS_PATH)
         # 兩個檔對不上 (只重建了一個、或 --build 中途中斷) 時，分數會默默對到錯的 doc ID
         if vectors.ndim != 2 or len(doc_ids) != vectors.shape[0]:
-            raise ValueError(f"語意向量檔與 doc ID 檔不一致 (向量 {vectors.shape}、ID {len(doc_ids)} 筆)，"
-                             f"請重新執行 python semantic.py --build")
+            raise SemanticUnavailable(f"語意向量檔與 doc ID 檔不一致 (向量 {vectors.shape}、ID {len(doc_ids)} 筆)，"
+                                      f"請重新執行 python SourceCode/semantic.py --build")
         _state["rows"] = {d: i for i, d in enumerate(doc_ids)}
         _state["doc_ids"], _state["vectors"] = doc_ids, vectors      # vectors 最後設定：不是 None 就代表全部載好
     return _state["vectors"], _state["doc_ids"]
@@ -128,7 +146,8 @@ def _is_boolean(query):
 @lru_cache(maxsize=64)
 def _hybrid_parts(query, apply_suggestions=False):
     """回傳 (parts, info)。parts = [(doc_id, 正規化 BM25, 正規化語意)]，候選集 = BM25 前 HYBRID_POOL 名 ∪ 語意前 HYBRID_POOL 名；
-    info = {"suggestions", "notes", "bm25_error"}：BM25 部分的拼字建議、萬用字元說明、無法計分的原因 (網頁顯示用)。
+    info = {"suggestions", "notes", "bm25_error", "boolean_error"}：BM25 部分的拼字建議、萬用字元說明、無法計分的原因，
+    以及是否為無法計分的布林查詢 (這時 parts 是空的，不退回語意)。
 
     兩邊的分數尺度不同 (BM25 沒有上限、cosine 約 -0.2~0.8)，所以各自用「第 1 名 → 1、第 HYBRID_POOL 名 → 0」
     正規化後再加權。只出現在一邊的文件，另一邊也用它的實際分數計算 (BM25 沒有命中任何查詢詞就是 0)。
@@ -138,12 +157,16 @@ def _hybrid_parts(query, apply_suggestions=False):
     if not Search.doc_lengths:
         Search.load_index()
 
-    info = {"suggestions": {}, "notes": [], "bm25_error": None}
+    info = {"suggestions": {}, "notes": [], "bm25_error": None, "boolean_error": False}
     try:
         bm25_ranked, info["suggestions"], info["notes"] = Search.search(
             query, interactive=False, weighting="bm25", top_k=HYBRID_POOL, apply_suggestions=apply_suggestions)
     except ValueError as error:     # 只有停用詞、引號不成對、只有 NOT 等：BM25 沒有分數，只剩語意
         bm25_ranked, info["bm25_error"] = [], str(error)
+    if info["bm25_error"] is not None and _is_boolean(query):
+        # 布林查詢 (例如只有 NOT) 無法計分時不能退回語意：模型會把「NOT kong」當成要找 kong，結果和使用者的意思相反
+        info["boolean_error"] = True
+        return [], info
     bm25 = dict(bm25_ranked)
     if bm25_ranked:
         bm25_ceiling = bm25_ranked[0][1]
@@ -155,7 +178,7 @@ def _hybrid_parts(query, apply_suggestions=False):
     rows = _state["rows"]
     # 布林條件只在 BM25 成功算出符合的文件時套用 (沒有符合的文件時結果就是空的)；
     # BM25 無法計分 (例如只有 NOT) 時沒有可用的條件，退回純語意
-    if info["bm25_error"] is None and _is_boolean(query):
+    if _is_boolean(query):
         allowed = np.full(len(scores), -np.inf, dtype=np.float32)
         keep = [rows[d] for d in bm25 if d in rows]
         allowed[keep] = scores[keep]
@@ -182,8 +205,9 @@ def hybrid_with_info(query, k=10, alpha=None, apply_suggestions=False):
     if not 0.0 <= alpha <= 1.0:
         raise ValueError(f"alpha 必須在 0~1 之間：{alpha}")
     if not query.strip() or k <= 0:
-        return [], {"suggestions": {}, "notes": [], "bm25_error": None}
+        return [], {"suggestions": {}, "notes": [], "bm25_error": None, "boolean_error": False}
     parts, info = _hybrid_parts(query, apply_suggestions)
+    info = copy.deepcopy(info)      # _hybrid_parts 有快取：回傳複本，呼叫端修改不會影響之後同一查詢的結果
     combined = [(doc_id, alpha * b + (1 - alpha) * s) for doc_id, b, s in parts]
     combined.sort(key=lambda item: item[1], reverse=True)
     return combined[:k], info
@@ -260,13 +284,15 @@ if __name__ == "__main__":
     parser.add_argument("query", nargs="*", help="查詢字串 (不加 --build 時)")
     parser.add_argument("--top", type=int, default=10)
     parser.add_argument("--hybrid", action="store_true", help="用混合排序 (BM25 + 語意)")
-    parser.add_argument("--alpha", type=float, default=None, help=f"混合排序的 BM25 權重 (預設 {HYBRID_ALPHA})")
+    parser.add_argument("--alpha", type=float, default=None,
+                        help=f"混合排序的 BM25 權重 (預設 {HYBRID_ALPHA})；有給就自動使用混合排序")
     args = parser.parse_args()
     if args.build:
         build()
     elif args.query:
         query = " ".join(args.query)
-        ranked = hybrid(query, args.top, args.alpha) if args.hybrid else semantic_search(query, args.top)
+        use_hybrid = args.hybrid or args.alpha is not None      # 給了 --alpha 就是要混合排序
+        ranked = hybrid(query, args.top, args.alpha) if use_hybrid else semantic_search(query, args.top)
         for rank, (doc_id, score) in enumerate(ranked, 1):
             print(f"{rank:>3}. {doc_id}  {score:.4f}")
     else:
