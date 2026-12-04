@@ -50,57 +50,72 @@ python SourceCode/WebApp.py                 # 開啟 http://127.0.0.1:8000
 python SourceCode/WebApp.py --port 8080     # 換 port
 ```
 
-啟動後約 20 秒載入索引，WARC 在背景掃描。掃描完成前就能搜尋，只是還不會顯示摘要。
+啟動後約 20 秒載入索引；WARC 掃描和語意模型在背景載入，完成前就能搜尋，只是還不會顯示摘要，第一次選「語意」「混合」會等模型載入完才出結果。終端機出現「語意模型與文件向量載入完成」就都準備好了。
 
 ### 命令列
 
 ```bash
-python SourceCode/Search.py                          # HW2 的互動搜尋 (tfidf / bm25 ...)
-python SourceCode/semantic.py footwear --top 10      # 語意檢索
+python SourceCode/Search.py                               # HW2 的互動搜尋 (tfidf / bm25 ...)
+python SourceCode/semantic.py footwear --top 10           # 語意檢索
+python SourceCode/semantic.py footwear --hybrid           # 混合排序，--alpha 0.3 可指定 BM25 權重
 ```
 
-## 3. 功能
+## 3. 網頁功能
 
-| 功能 | 模組 | 狀態 | 怎麼用 |
-|---|---|---|---|
-| 布林、片語、萬用字元、拼字校正、tfidf／bm25 | HW2 | 完成 | 查詢語法見 [`hw2/README.md`](../hw2/README.md) |
-| 相關回饋（Rocchio） | A | 已接上網頁 | 見下方說明 |
-| 查詢擴展詞建議 | A | 函式完成，網頁未接 | |
-| 結果分群、2D 散佈圖 | B | 開發中 | |
-| 語意檢索 | C | 函式完成，網頁未接 | `semantic.py` 命令列 |
-| 混合排序（BM25 + 語意） | C | 第 3 週 | |
-| 評估（P@10、MAP、nDCG）、語言模型 | D | 開發中 | |
+| 功能 | 模組 | 怎麼用 |
+|---|---|---|
+| 布林、片語、萬用字元、拼字校正 | HW2 | 直接輸入，語法見 [`hw2/README.md`](../hw2/README.md) |
+| 排序方案 | HW2、C | 搜尋框旁的選單：`tfidf`、`tfidf-raw`、`bm25`、語意、混合 |
+| 相關詞建議 | A | 結果上方「相關詞建議」，點一個詞就加進查詢重搜 |
+| 相關回饋（Rocchio） | A | 勾 👍／👎 後按「依回饋重新搜尋」 |
+| 結果分群、2D 散佈圖 | B | 選單選「分群：k-means」或「階層式」，左側點一群只看該群，點散佈圖的點打開文件 |
 
-### 相關回饋怎麼用
+### 排序方案
 
-1. 搜尋後，在每筆結果的 doc ID 旁勾選 👍（相關）或 👎（不相關）。
-2. 按「依回饋重新搜尋」，系統會用 Rocchio 修正查詢向量，再以 tfidf cosine 重新排序。
-3. 結果頁上方會列出 Rocchio 新加入的詞，按「清除回饋」回到原始結果。
-4. 勾選會保留在網址上，可以繼續勾、再重查，多輪累積。
+- **tfidf／bm25**：傳統方法，查詢詞要出現在文件裡才找得到。
+- **語意**：用 `all-MiniLM-L6-v2` 比較查詢和文件的意思，字面不同也找得到（例：`footwear` 找到靴子、球鞋）。不支援布林語法。
+- **混合**：`α × BM25 + (1−α) × 語意`，兩邊分數先各自正規化到 0～1，α 在 `config.py` 的 `HYBRID_ALPHA`。
 
-範例：查 `jaguar`，把汽車相關的結果勾 👍、樂團的勾 👎，重查後前 10 名幾乎都是汽車。
+### 相關回饋
 
-## 4. 設定（`SourceCode/config.py`）
+1. 在每筆結果的 doc ID 旁勾選 👍（相關）或 👎（不相關），按「依回饋重新搜尋」。
+2. 系統用 Rocchio 修正查詢，再以 tfidf cosine 重新排序（不論原本選哪個排序方案）。上方會列出新加入的詞，按「清除回饋」回到原始結果。
+3. 勾選會保留在網址上，可以多輪累積。
+
+範例：查 `jaguar`，把汽車相關的結果勾 👍、其他意思的勾 👎，重查後前 10 名幾乎都是汽車。
+
+## 4. 評估實驗
+
+需要相關性標註檔 `eval/qrels.txt`，完整說明見 [`eval/D_README.md`](eval/D_README.md)。
+
+```bash
+python SourceCode/Pooling.py annotate --methods tfidf bm25 --depth 20      # 標註 (可中斷，下次接著標)
+python SourceCode/RunExperiments.py --plugins semantic feedback            # 比較所有方法 (含語意、混合、虛擬回饋)
+```
+
+`--plugins semantic` 會載入 `semantic`、`hybrid`，以及固定 α 的 `hybrid-0.1`～`hybrid-0.9`，用來決定 `HYBRID_ALPHA`。
+
+## 5. 設定（`SourceCode/config.py`）
 
 除了 HW2 原有的參數，另外有：
 
 | 參數 | 模組 | 說明 | 預設 |
 |---|---|---|---|
 | `ROCCHIO_ALPHA`、`ROCCHIO_BETA`、`ROCCHIO_GAMMA` | A | Rocchio 的原查詢／相關／不相關權重 | `1.0`、`0.75`、`0.15` |
-| `EXPAND_TERMS_M` | A | 擴展詞數量 | `5` |
+| `EXPAND_TERMS_M` | A | 相關詞建議的數量 | `5` |
+| `CLUSTER_METHOD`、`CLUSTER_TOP_N` | B | 預設分群方式（`kmeans`／`hier`）、對前幾篇分群 | `kmeans`、`100` |
 | `SEMANTIC_MODEL` | C | sentence-transformers 模型 | `all-MiniLM-L6-v2` |
-| `SEMANTIC_BODY_WORDS` | C | 每篇取內文前幾個詞編碼 | `200` |
-| `SEMANTIC_VECTORS_PATH`、`SEMANTIC_IDS_PATH` | C | 語意向量與 doc ID 順序檔 | `final_project/` 下 |
+| `HYBRID_ALPHA` | C | 混合排序中 BM25 的權重（0 = 純語意、1 = 純 BM25） | `0.5` |
 
-## 5. 程式結構（`SourceCode/`）
+## 6. 程式結構（`SourceCode/`）
 
 | 檔案 | 負責 | 內容 |
 |---|---|---|
-| `Search.py` | 共用 | 索引載入、各種查詢與排序（HW2）；新增 `get_doc_vector`（A）、`query_vector`、`rank_by_vector`（C） |
+| `Search.py` | 共用 | 索引載入、各種查詢與排序（HW2）；`get_doc_vector`、`query_vector`、`rank_by_vector` |
 | `analyzer.py` | 共用 | 查詢斷詞，與 HW1 索引相同：小寫、停用詞、Porter 詞幹 |
 | `docs.py` | C | 讀 WARC、HTML 轉成標題 + 內文；網頁和語意編碼共用 |
-| `feedback.py` | A | `rocchio()`、`expand_terms()` |
-| `semantic.py` | C | `semantic_search()`、離線編碼 `--build` |
+| `feedback.py` | A | `rocchio()`、`expand_terms()`、`prf()` |
+| `clustering.py` | B | 分群、標籤、2D 散佈圖 |
+| `semantic.py` | C | `semantic_search()`、`hybrid()`、離線編碼 `--build` |
 | `WebApp.py` | C | 網頁介面，整合各模組 |
-| `clustering.py` | B | 開發中 |
-| `evaluate.py`、`lm.py` | D | 開發中 |
+| `Evaluate.py`、`LMSearch.py`、`Methods.py`、`Pooling.py`、`RunExperiments.py` | D | 評估指標、語言模型檢索、方法註冊、標註、實驗 |
