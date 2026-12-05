@@ -41,3 +41,11 @@ WILDCARD_MAX_TERMS = 50
 
 # 模型名稱
 DEFAULT_MODEL = "llama3.2"
+
+# RAG：每個 prompt 取前幾篇文件放進 Context、每篇取前幾個字
+RAG_TOP_K = 3
+RAG_CONTEXT_CHARS = 800
+
+# RAG 批次模式 (RagLLM.py --prompts) 的預設輸入與輸出
+RAG_PROMPTS_FILE_PATH = os.path.join(BASE_DIR, "prompts.txt")
+RAG_OUTPUT_FILE_PATH = os.path.join(BASE_DIR, "HW3_RAG.txt")
