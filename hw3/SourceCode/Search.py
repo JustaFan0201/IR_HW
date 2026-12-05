@@ -27,7 +27,7 @@ term_offsets = {}   # term -> 該詞在索引檔中的位元組位置 (phrase/pr
 def load_index():
     if not os.path.exists(INDEX_FILE_PATH):
         print(f"[錯誤] 找不到索引檔：{INDEX_FILE_PATH}")
-        print("請確認是否已將 HW1.txt 複製到 hw2 資料夾下！")
+        print("請先執行 python SourceCode/EmbedTokens.py 產生嵌入學號後的 hw3/HW1.txt。")
         exit(1)
 
     print(f"正在載入倒排索引: {INDEX_FILE_PATH} ...")
@@ -659,7 +659,7 @@ def positive_int(value):
     return number
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="IR HW2: 向量空間模型搜尋 (TF-IDF + cosine similarity)")
+    parser = argparse.ArgumentParser(description="IR HW3 retriever (沿用 HW2): 向量空間模型搜尋 (TF-IDF + cosine similarity)")
     parser.add_argument("--top", type=positive_int, default=TOP_K,
                         help=f"顯示/輸出前 N 名 (預設 {TOP_K}，可在 config.py 的 TOP_K 修改)")
     parser.add_argument("--weighting", choices=WEIGHTING_SCHEMES, default=DEFAULT_WEIGHTING,

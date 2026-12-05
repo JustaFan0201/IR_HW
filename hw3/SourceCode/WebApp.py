@@ -1,15 +1,17 @@
-"""HW2 加分：網頁搜尋介面 (只用 Python 標準函式庫，不需額外套件)。
+"""HW3 網頁介面：沿用 HW2 的搜尋頁，再加上 RAG 問答頁 (只用 Python 標準函式庫 + RagLLM 的 ollama)。
 
     python SourceCode/WebApp.py [--port 8000] [--top 10] [--weighting tfidf] [--champion R]
 
 啟動後開啟 http://127.0.0.1:8000 。功能：
-  - 搜尋框 (支援布林、片語、鄰近、萬用字元) 與權重方案、顯示筆數選單
-  - 拼字/發音建議，點一下就套用
-  - 結果摘要並標示查詢詞 (highlighting)，點標題可看全文 (同樣標示)
+  - 搜尋 (/)：HW2 的搜尋框 (支援布林、片語、鄰近、萬用字元)、權重方案與顯示筆數選單、
+    拼字/發音建議、結果摘要標示查詢詞，點標題可看全文
+  - RAG 問答 (/rag)：輸入 prompt，並排顯示「無 RAG」與「有 RAG」的 LLM 回應，
+    下方列出檢索來源與送給 LLM 的完整提示詞 (system prompt + final prompt)
 摘要與全文來自 HW1 的 WARC 檔 (config.py 的 WARC_FILE_PATH)；找不到該檔時仍可搜尋，只是不顯示摘要。
 """
 import argparse
 import html
+import json
 import os
 import re
 import threading
@@ -20,13 +22,18 @@ from urllib.parse import parse_qs, urlparse
 
 import Search
 from analyzer import analyze, token_spans
-from config import BASE_DIR, DEFAULT_WEIGHTING, TOP_K, WARC_FILE_PATH
+from config import (BASE_DIR, DEFAULT_MODEL, DEFAULT_WEIGHTING, RAG_CONTEXT_CHARS, RAG_TOP_K, TOP_K,
+                    WARC_FILE_PATH)
 
 SNIPPET_CHARS = 300
 FULL_TEXT_CHARS = 100_000
 TOP_CHOICES = (10, 20, 50, 100)
 EXAMPLES = ['airplanes', 'United States government', 'hong AND NOT kong', '"hong kong"~5',
             'govern*', 'goverment', 'mikrosoft']
+RAG_TOP_CHOICES = (1, 3, 5)
+RAG_EXAMPLES = ['112590007', '112590030', '112590013', '112590019',
+                'What is the VA/DC/MD Aviation Meetup?',
+                'Who could become Supporting Organizations for the Trade Show at WIREC 2008?']
 
 
 # ---------------------------------------------------------------- 文件內容 (WARC)
@@ -135,8 +142,12 @@ class DocStore:
 # ---------------------------------------------------------------- 標示查詢詞
 
 def query_terms_for_highlight(query, suggestions):
-    """查詢裡要標示的詞幹 (含萬用字元展開的詞與拼字建議)。"""
-    expression = Search.parse_boolean_query(query)
+    """查詢裡要標示的詞幹 (含萬用字元展開的詞與拼字建議)。
+    查詢不是合法的布林語法時 (例如 RAG 頁傳來的自然語言 prompt)，改用一般切詞結果。"""
+    try:
+        expression = Search.parse_boolean_query(query)
+    except ValueError:
+        expression = None
     terms = set(Search.get_boolean_terms(expression)) if expression is not None else set(analyze(query))
     for matches in suggestions.values():
         terms.update(matches[:1])
@@ -195,7 +206,23 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .snippet{margin-top:4px;word-break:break-word}mark{background:var(--mark);color:inherit;padding:0 2px;border-radius:3px}
 .fulltext{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;white-space:pre-wrap;word-break:break-word}
 .empty{color:var(--muted);padding:20px 0}
+nav{display:flex;gap:4px;margin-bottom:14px;border-bottom:1px solid var(--line)}
+nav a{padding:6px 14px;border-radius:8px 8px 0 0;color:var(--muted)}nav a.on{color:var(--fg);font-weight:600;border-bottom:2px solid var(--accent)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}@media (max-width:720px){.cols{grid-template-columns:1fr}}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;min-width:0}
+.panel h2{font-size:15px;margin:0 0 8px;display:flex;justify-content:space-between;gap:8px}.panel h2 span{color:var(--muted);font-weight:400;font-size:13px}
+.answer{white-space:pre-wrap;word-break:break-word}.answer.wait{color:var(--muted)}
+h3{font-size:16px;margin:22px 0 6px}
+details{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:10px 0}
+summary{cursor:pointer;font-weight:600}
+pre.prompt{white-space:pre-wrap;word-break:break-word;font:13px/1.5 ui-monospace,Consolas,monospace;margin:8px 0;padding:10px;background:var(--bg);border-radius:8px}
 """
+
+
+def nav(active):
+    tabs = (("/", "搜尋"), ("/rag", "RAG 問答"))
+    return "<nav>" + "".join(
+        f"<a href='{href}'{' class=on' if href == active else ''}>{label}</a>" for href, label in tabs) + "</nav>"
 
 
 def page(title, body):
@@ -207,6 +234,7 @@ def page(title, body):
 class App:
     def __init__(self, top, weighting, champion, store):
         self.top, self.weighting, self.champion, self.store = top, weighting, champion, store
+        self._rag = None  # RagLLM 模組，第一次用到 RAG 頁才載入
 
     def search_form(self, q, weighting, top):
         weight_options = "".join(
@@ -218,7 +246,7 @@ class App:
         examples = " ".join(
             f"<a href='/?q={html.escape(requests_quote(e))}&weighting={weighting}&top={top}'>{html.escape(e)}</a>"
             for e in EXAMPLES)
-        return (f"<h1>IR HW2 搜尋</h1><p class='sub'>向量空間模型 (TF-IDF + cosine)，索引來自 HW1，共 {Search.TOTAL_DOCS:,} 篇</p>"
+        return (f"{nav('/')}<h1>IR HW3 搜尋</h1><p class='sub'>向量空間模型 (TF-IDF + cosine)，索引來自 HW1，共 {Search.TOTAL_DOCS:,} 篇</p>"
                 f"<form class='search' action='/' method='get'>"
                 f"<input type='text' name='q' value='{html.escape(q, quote=True)}' placeholder='例如：hong AND NOT kong' autofocus>"
                 f"<select name='weighting'>{weight_options}</select><select name='top'>{top_options}</select>"
@@ -238,7 +266,7 @@ class App:
         body = [self.search_form(q, weighting, top)]
         if q:
             body.append(self.results(q, weighting, top, apply_suggestions))
-        return page("IR HW2 搜尋" if not q else f"{q} - IR HW2 搜尋", "".join(body))
+        return page("IR HW3 搜尋" if not q else f"{q} - IR HW3 搜尋", "".join(body))
 
     def results(self, q, weighting, top, apply_suggestions):
         started = time.perf_counter()
@@ -304,6 +332,125 @@ class App:
                     f"<p><a href='{html.escape(back)}'>← 回搜尋結果</a></p><h1>{html.escape(doc[0] or doc_id)}</h1>"
                     f"<div class='id sub'>{html.escape(doc_id)}</div>{cut}<div class='fulltext'>{highlight(text, terms)}</div>")
 
+    # ------------------------------------------------------------ RAG 問答
+
+    def rag_module(self):
+        """第一次用到才 import RagLLM (需要 ollama 套件)，並讓它共用已載入的索引與 DocStore。"""
+        if self._rag is None:
+            import RagLLM
+            RagLLM.attach_doc_store(self.store)
+            self._rag = RagLLM
+        return self._rag
+
+    def rag_params(self, params):
+        q = params.get("q", [""])[0].strip()
+        weighting = params.get("weighting", [self.weighting])[0]
+        if weighting not in Search.WEIGHTING_SCHEMES:
+            weighting = self.weighting
+        try:
+            top = max(1, min(10, int(params.get("top", [RAG_TOP_K])[0])))
+        except ValueError:
+            top = RAG_TOP_K
+        return q, weighting, top
+
+    def rag(self, params):
+        q, weighting, top = self.rag_params(params)
+        weight_options = "".join(
+            f"<option value='{w}'{' selected' if w == weighting else ''}>{w}</option>"
+            for w in Search.WEIGHTING_SCHEMES)
+        top_options = "".join(
+            f"<option value='{n}'{' selected' if n == top else ''}>取前 {n} 篇</option>"
+            for n in sorted(set(RAG_TOP_CHOICES) | {top}))
+        examples = " ".join(
+            f"<a href='/rag?q={html.escape(requests_quote(e))}&weighting={weighting}&top={top}'>{html.escape(e)}</a>"
+            for e in RAG_EXAMPLES)
+        body = [nav("/rag"),
+                "<h1>IR HW3 RAG 問答</h1><p class='sub'>Retriever：HW2 Search (HW1 倒排索引) · "
+                f"Generator：Ollama {html.escape(DEFAULT_MODEL)} · 同時顯示有 / 無 RAG 的回應</p>"
+                "<form class='search' action='/rag' method='get'>"
+                f"<input type='text' name='q' value='{html.escape(q, quote=True)}' placeholder='例如：112590013' autofocus>"
+                f"<select name='weighting'>{weight_options}</select><select name='top'>{top_options}</select>"
+                f"<button type='submit'>詢問</button></form><div class='examples'>範例：{examples}</div>"]
+        if not q:
+            return page("IR HW3 RAG 問答", "".join(body))
+
+        try:
+            rag = self.rag_module()
+        except ImportError as error:
+            body.append(f"<div class='notice'>無法使用 RAG：{html.escape(str(error))} (請先 pip install -r requirements.txt)</div>")
+            return page(f"{q} - IR HW3 RAG 問答", "".join(body))
+
+        started = time.perf_counter()
+        docs, error = rag.retrieve(q, top, weighting)
+        elapsed = (time.perf_counter() - started) * 1000
+
+        body.append("<div class='cols'>"
+                    "<div class='panel'><h2>無 RAG 對照組 <span id='t-norag'></span></h2>"
+                    "<div class='answer wait' id='a-norag'>產生中…</div></div>"
+                    "<div class='panel'><h2>有 RAG 實驗組 <span id='t-rag'></span></h2>"
+                    "<div class='answer wait' id='a-rag'>"
+                    + ("產生中…" if error is None else "這個 prompt 沒有可搜尋的詞，因此沒有 Context 可提供給 LLM。")
+                    + "</div></div></div>")
+
+        body.append("<h3>檢索來源</h3>")
+        if error is not None:
+            body.append(f"<div class='notice'>無法檢索：{html.escape(error)}</div>")
+        elif not docs:
+            body.append("<div class='empty'>沒有找到相關文件。</div>")
+        else:
+            body.append(f"<div class='meta'>HW2 Search ({weighting})，前 {len(docs)} 篇 · {elapsed:.0f} ms"
+                        f" · 每篇取前 {RAG_CONTEXT_CHARS} 字放進 Context</div>")
+            terms = set(analyze(q))
+            for d in docs:
+                link = f"/doc?id={requests_quote(d['doc_id'])}&q={requests_quote(q)}"
+                title = d["title"] or d["doc_id"]
+                snippet = make_snippet(d["text"], terms) if d["text"] else ""
+                body.append(
+                    f"<div class='result'><span class='score'>{d['score']:.6f}</span>"
+                    f"<div class='title'>{d['rank']}. <a href='{html.escape(link)}'>{highlight(title[:120], terms)}</a></div>"
+                    f"<div class='id'>{html.escape(d['doc_id'])}</div>"
+                    + (f"<div class='snippet'>{snippet}</div>" if snippet else "") + "</div>")
+            if not self.store.ready:
+                body.append("<div class='meta'>(WARC 尚未掃描完成或找不到，Context 只有文件 ID 與分數)</div>")
+
+        body.append("<h3>送給 LLM 的提示詞</h3>")
+        if error is None:
+            body.append("<details open><summary>有 RAG：system prompt</summary>"
+                        f"<pre class='prompt'>{html.escape(rag.RAG_SYSTEM)}</pre></details>"
+                        "<details><summary>有 RAG：final prompt (檢索到的文件 + 使用者 prompt)</summary>"
+                        f"<pre class='prompt'>{html.escape(rag.rag_prompt(q, docs))}</pre></details>")
+        body.append("<details><summary>無 RAG：system prompt + 使用者 prompt</summary>"
+                    f"<pre class='prompt'>{html.escape(rag.NO_RAG_SYSTEM)}\n\n{html.escape(q)}</pre></details>")
+
+        query = json.dumps(f"q={requests_quote(q)}&weighting={weighting}&top={top}").replace("<", "\\u003c")
+        modes = json.dumps(["norag", "rag"] if error is None else ["norag"])
+        body.append(f"""<script>
+(function () {{
+  const query = {query};
+  for (const mode of {modes}) {{
+    const answer = document.getElementById('a-' + mode), timer = document.getElementById('t-' + mode);
+    const started = Date.now();
+    const tick = setInterval(() => {{ answer.textContent = '產生中… ' + Math.round((Date.now() - started) / 1000) + ' 秒'; }}, 1000);
+    fetch('/api/answer?mode=' + mode + '&' + query)
+      .then(r => r.json())
+      .then(d => {{ answer.textContent = d.answer; timer.textContent = d.seconds.toFixed(1) + ' 秒'; }})
+      .catch(e => {{ answer.textContent = '錯誤：' + e; }})
+      .finally(() => {{ clearInterval(tick); answer.classList.remove('wait'); }});
+  }}
+}})();
+</script>""")
+        return page(f"{q} - IR HW3 RAG 問答", "".join(body))
+
+    def api_answer(self, params):
+        """回傳一組 LLM 回應 (JSON)：mode=rag 有 RAG、mode=norag 無 RAG。"""
+        q, weighting, top = self.rag_params(params)
+        use_rag = params.get("mode", ["rag"])[0] == "rag"
+        if not q:
+            return {"answer": "沒有輸入 prompt。", "seconds": 0.0}
+        started = time.perf_counter()
+        response, _ = self.rag_module().answer(q, use_rag, top_k=top, weighting=weighting)
+        return {"answer": response, "seconds": time.perf_counter() - started}
+
 
 def requests_quote(value):
     from urllib.parse import quote
@@ -316,19 +463,29 @@ def make_handler(app):
             url = urlparse(self.path)
             params = parse_qs(url.query)
             try:
+                content_type = "text/html; charset=utf-8"
                 if url.path == "/":
                     content = app.home(params)
                 elif url.path == "/doc":
                     content = app.document(params)
+                elif url.path == "/rag":
+                    content = app.rag(params)
+                elif url.path == "/api/answer":
+                    content = json.dumps(app.api_answer(params), ensure_ascii=False)
+                    content_type = "application/json; charset=utf-8"
                 else:
                     self.send_error(404)
                     return
                 status = 200
             except Exception as error:  # 不讓單一請求的錯誤把伺服器弄掛
-                content, status = page("錯誤", f"<div class='notice'>內部錯誤：{html.escape(repr(error))}</div>"), 500
+                if url.path == "/api/answer":
+                    content = json.dumps({"answer": f"內部錯誤：{error!r}", "seconds": 0.0}, ensure_ascii=False)
+                else:
+                    content = page("錯誤", f"<div class='notice'>內部錯誤：{html.escape(repr(error))}</div>")
+                status = 500
             data = content.encode("utf-8")
             self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -340,7 +497,7 @@ def make_handler(app):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="IR HW2: 網頁搜尋介面")
+    parser = argparse.ArgumentParser(description="IR HW3: 網頁搜尋介面 (沿用 HW2)")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--top", type=Search.positive_int, default=TOP_K, help="預設顯示前 N 名")
@@ -362,7 +519,7 @@ if __name__ == "__main__":
         print(f"[提醒] 找不到 WARC 檔 {WARC_FILE_PATH}，網頁仍可搜尋，但不會顯示摘要與全文。")
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(App(args.top, args.weighting, args.champion, store)))
-    print(f"網頁介面已啟動：http://{args.host}:{args.port}  (Ctrl+C 結束)")
+    print(f"網頁介面已啟動：http://{args.host}:{args.port}  (RAG 問答：/rag，Ctrl+C 結束)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
