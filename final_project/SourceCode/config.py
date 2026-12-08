@@ -44,8 +44,23 @@ ROCCHIO_ALPHA = 1.0  # 原始查詢向量權重
 ROCCHIO_BETA = 0.75  # 相關文件向量權重
 ROCCHIO_GAMMA = 0.15 # 不相關文件向量權重
 
+# prf 設定參數
+PRF_DOCS = 10          # 虛擬相關回饋預設取前幾篇當相關文件
+PRF_MAX_VEC_TERMS = 50  # 改寫後查詢向量最多保留幾個詞
+PRF_MAX_DF_RATIO = 0.05  # 排除 df 佔比超過此值的詞 (避免雜訊詞)
+
 # 盲目相關回饋 (PRF) 擴展詞數量
 EXPAND_TERMS_M = 5
+
+# clustering.py 參數 ----
+CLUSTER_TOP_N = 100            # 對排名前 N 篇結果分群
+CLUSTER_METHOD = "kmeans"      # kmeans 或 hier
+CLUSTER_K_MIN = 2              # 自動選群數 (silhouette) 的範圍
+CLUSTER_K_MAX = 6
+CLUSTER_LABEL_TERMS = 3        # 群標籤用幾個詞
+CLUSTER_MIN_SILHOUETTE = 0.05  # 自動選群數時，最佳 silhouette 低於此值就不分群
+CLUSTER_MIN_SIZE = 3           # 自動選群數時，每群至少幾篇 (與前 N 篇的 5% 取大者)
+CLUSTER_CONTEXT_WINDOW = 15    # 「查詢詞前後文」分群：查詢詞前後各取幾個詞
 
 # semantic.py 設定參數 (模組 C：語意檢索)
 SEMANTIC_MODEL = "all-MiniLM-L6-v2"
@@ -53,3 +68,8 @@ SEMANTIC_BODY_WORDS = 200  # 每篇取標題 + 內文前幾個字編碼
 SEMANTIC_BATCH_SIZE = 64
 SEMANTIC_VECTORS_PATH = os.path.join(BASE_DIR, "semantic_vectors.npy")   # 文件向量 (已正規化)，不進 git
 SEMANTIC_IDS_PATH = os.path.join(BASE_DIR, "semantic_doc_ids.txt")       # 向量列順序對應的 doc ID，不進 git
+
+# 混合排序：hybrid = α × BM25 + (1−α) × 語意，兩邊分數先各自 min-max 正規化到 0~1
+HYBRID_ALPHA = 0.5   # BM25 的權重 (0 = 純語意、1 = 純 BM25)；暫定值，有 qrels 後比較 hybrid-0.x 再調
+HYBRID_POOL = 100    # 候選集 = BM25 前 HYBRID_POOL 名 ∪ 語意前 HYBRID_POOL 名；各自第 HYBRID_POOL 名的分數當正規化下限
+HYBRID_SWEEP = (0.1, 0.3, 0.5, 0.7, 0.9)   # 實驗用：另外註冊成 hybrid-0.1、hybrid-0.3 ... 一次比較
