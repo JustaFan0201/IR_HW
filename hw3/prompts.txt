@@ -1,0 +1,19 @@
+# RagLLM.py 批次模式的 prompt：一行一個，# 開頭與空行略過
+# python SourceCode/RagLLM.py --prompts   → 結果寫到 HW3_RAG.txt
+
+# 特殊 token：嵌入文件集的組員學號 (embed_tokens.json)
+112590007
+112590030
+112590013
+112590019
+Which document contains student ID 112590013?
+
+# ClueWeb09 文件集裡的內容
+What is the VA/DC/MD Aviation Meetup?
+Who could become Supporting Organizations for the Trade Show at WIREC 2008?
+What is asterisk-addons on ATrpms?
+What did the photographer see at the Pentagon on September 11 2001?
+What is Microsoft Internet Information Server?
+
+# 只有停用詞：沒有可搜尋的詞，有 RAG 時不呼叫 LLM
+the of a
