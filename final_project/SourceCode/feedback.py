@@ -1,7 +1,16 @@
 import Search as S
-from analyzer import analyze
+from analyzer import analyze, token_spans
 from config import (ROCCHIO_ALPHA, ROCCHIO_BETA, ROCCHIO_GAMMA, EXPAND_TERMS_M,
-                     TOP_K, PRF_DOCS, PRF_MAX_VEC_TERMS, PRF_MAX_DF_RATIO)
+                     TOP_K, PRF_DOCS, PRF_MAX_VEC_TERMS, PRF_MAX_DF_RATIO, EXPAND_MIN_DOC_FREQ, EXPAND_WORDNET_BOOST)
+import re
+import threading
+import warnings
+from nltk.corpus import wordnet as wn
+
+_wordnet_lock = threading.Lock()
+_wordnet_checked = False
+_WORDNET_AVAILABLE = False
+_WORDNET_MAX_SYNSETS = 3
 
 def rocchio(query_vec: dict[str, float],
             rel_ids: list[str],
@@ -41,14 +50,103 @@ def rocchio(query_vec: dict[str, float],
     # 剔除權重 <= 0 的詞
     return {term: w for term, w in new_vec.items() if w > 0}
 
+def _disable_wordnet(error: Exception) -> None:
+    """停用同義詞加權並警告一次；呼叫端必須已持有 _wordnet_lock。"""
+    global _wordnet_checked, _WORDNET_AVAILABLE
+    if _wordnet_checked and not _WORDNET_AVAILABLE:
+        return
+    _wordnet_checked, _WORDNET_AVAILABLE = True, False
+    warnings.warn(
+        f"WordNet 語料庫無法使用 ({type(error).__name__}: {error})，expand_terms() 的同義詞加權功能將停用 "
+        "(不影響主要的共現擴展詞功能)。"
+        "請執行 python -c \"import nltk; nltk.download('wordnet'); nltk.download('omw-1.4')\"；"
+        "若下載曾中斷，請先刪除不完整的 wordnet.zip",
+        RuntimeWarning
+    )
+
+def _ensure_wordnet_loaded() -> bool:
+    """第一次呼叫時嘗試載入 wordnet，之後直接回傳快取的結果，不重複嘗試。"""
+    global _wordnet_checked, _WORDNET_AVAILABLE
+    if _wordnet_checked:
+        return _WORDNET_AVAILABLE
+    with _wordnet_lock:
+        if _wordnet_checked:  # 雙重檢查，避免多執行緒同時通過第一層判斷
+            return _WORDNET_AVAILABLE
+        try:
+            wn.ensure_loaded()
+            _WORDNET_AVAILABLE = True
+            _wordnet_checked = True
+        except Exception as error:  # 缺檔是 LookupError，zip 損毀是 BadZipFile
+            _disable_wordnet(error)
+    return _WORDNET_AVAILABLE
+
+def _wordnet_synonym_stems(literal_terms) -> set[str]:
+    """取得原文查詢詞 (literal_terms，轉小寫、去停用詞、套用拼字校正後、但尚未做 Porter stemming
+    的完整單字；不可傳入詞幹，WordNet 查不到詞幹) 的 WordNet 同義詞，轉成詞幹後回傳集合。
+
+    每個詞只取前 _WORDNET_MAX_SYNSETS 個詞義 (WordNet 依常用程度排序)，避免冷僻詞義
+    (例如 bank 的「信賴」詞義) 混入跟主題無關的同義詞；只收單字 lemma，
+    跳過含底線的多字片語 (例如 money_box)，避免片語被拆散成無關的單字。
+
+    wordnet 語料庫未安裝時回傳空集合，不中斷 (第一次失敗後會印一次警告並記住，
+    之後不再重試)。
+    """
+    if not _ensure_wordnet_loaded():
+        return set()
+
+    synonym_stems = set()
+    for word in literal_terms:
+        word = word.lower()
+        if not re.fullmatch(r"\w+(?:['’-]\w+)*", word):
+            continue
+        with _wordnet_lock:
+            if not _WORDNET_AVAILABLE:  # 可能剛被其他執行緒停用
+                return set()
+            try:
+                lemma_names = [name for syn in wn.synsets(word)[:_WORDNET_MAX_SYNSETS]
+                               for name in syn.lemma_names()]
+            except Exception as error:
+                _disable_wordnet(error)
+                return set()
+        for lemma_name in lemma_names:
+            if not re.fullmatch(r"[A-Za-z]+", lemma_name):
+                continue  # 跳過含 _ - ' 的 lemma，避免 analyze() 拆出 line、site 這類碎片
+            synonym_stems.update(analyze(lemma_name))
+    return synonym_stems
+
+def _positive_literal_words(query: str) -> list[str]:
+    """取 query 中要查 WordNet 的原字：依索引的切詞規則，排除停用詞、NOT 底下的詞與萬用字元。"""
+    text = re.sub(r"\S*\*\S*", " ", query)  # 整個拿掉含 * 的字，避免留下碎片
+    words = [(text[start:end], stem) for start, end, stem in token_spans(text) if analyze(text[start:end])]
+    try:
+        expression = S.parse_boolean_query(query)
+    except ValueError:
+        expression = None
+    if expression is not None:
+        positive = set(S.get_boolean_terms(expression, include_wildcard=False))
+        words = [(word, stem) for word, stem in words if stem in positive]
+    return [word for word, _ in words]
+
 def expand_terms(query: str,
                  top_ids: list[str],
                  m=EXPAND_TERMS_M,
-                 already_analyzed_terms: list[str] | None = None) -> list[tuple[str, float]]:
+                 already_analyzed_terms: list[str] | None = None,
+                 min_doc_freq: int = EXPAND_MIN_DOC_FREQ,
+                 wordnet_boost: float = EXPAND_WORDNET_BOOST) -> list[tuple[str, float]]:
     """回傳建議擴展詞 [(詞, 分數)]，分數高到低，最多 m 個，不含原查詢已有的詞。
+
+    以 top_ids 文件的詞共現 (tf-idf 權重加總) 為主要依據；
+    若候選詞同時是查詢詞的 WordNet 同義詞 (取前幾個常用詞義、排除多字片語)，
+    額外加權 wordnet_boost 比例 (只影響排序，不會把同義詞當成新候選詞加進來)。
+    同義詞查詢使用解析後、去除布林運算子與萬用字元的原文單字 (非詞幹，WordNet
+    查不到詞幹)，並在套用拼字校正後才查，避免運算子或錯字污染加權結果。
+
+    query drift 防護：候選詞至少要出現在 min(min_doc_freq, 候選文件數) 篇 top_ids 文件裡
+    才列入候選；若沒有任何詞達到門檻，退回不過濾的結果，避免建議全部消失。
 
     若呼叫端已經做過拼字校正或布林/萬用字元展開，要透過 already_analyzed_terms 傳入，
     確保排除的詞跟實際拿去搜尋的詞一致；不傳的話則退回用 query 自行分析。
+    WordNet 只查 query 裡的正向字面詞 (取詞幹前的原字)；拼字建議換上的詞沒有原字，不做同義詞加權。
 
     註：若 query 為布林語法錯誤（例如引號不成對）或只含停用詞，
     Search.parse_boolean_query 內部會丟出 ValueError，此函式會將其視為
@@ -66,11 +164,28 @@ def expand_terms(query: str,
             pass
 
     term_scores = {}
+    term_doc_count = {}
     for doc_id in top_ids:
         d_vec = S.get_doc_vector(doc_id)
         for term, w in d_vec.items():
-            if term not in orig_terms:
-                term_scores[term] = term_scores.get(term, 0.0) + w
+            if term in orig_terms:
+                continue
+            term_scores[term] = term_scores.get(term, 0.0) + w
+            term_doc_count[term] = term_doc_count.get(term, 0) + 1
+
+    # query drift 防護：門檻不超過候選文件數；全部被濾掉時退回不過濾
+    effective_min_doc_freq = min(min_doc_freq, len(top_ids))
+    term_scores = {
+        t: w for t, w in term_scores.items()
+        if term_doc_count[t] >= effective_min_doc_freq
+    } or term_scores
+
+    # WordNet 輔助：用原文單字 (非詞幹) 查同義詞，轉詞幹後跟共現候選詞比對
+    if wordnet_boost > 0:
+        synonym_stems = _wordnet_synonym_stems(_positive_literal_words(query)) - orig_terms
+        for term in term_scores:
+            if term in synonym_stems:
+                term_scores[term] *= (1 + wordnet_boost)
 
     ranked = sorted(term_scores.items(), key=lambda x: x[1], reverse=True)
     return ranked[:m]

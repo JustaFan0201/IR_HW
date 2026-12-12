@@ -16,7 +16,10 @@ cd final_project
 
 ```bash
 pip install -r requirements.txt
+python -c "import nltk; nltk.download('wordnet'); nltk.download('omw-1.4')"
 ```
+> 若略過 wordnet 下載，`expand_terms()` 仍可正常運作（自動退化為純共現版本），
+> 僅在第一次呼叫擴展詞功能時印出一次警告訊息，不影響搜尋結果。
 
 `requirements.txt` 包含 nltk、numpy、sentence-transformers。第一次使用語意檢索時，會自動下載 `all-MiniLM-L6-v2` 模型（約 90MB）。
 
