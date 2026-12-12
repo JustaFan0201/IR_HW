@@ -45,12 +45,13 @@ ROCCHIO_BETA = 0.75  # 相關文件向量權重
 ROCCHIO_GAMMA = 0.15 # 不相關文件向量權重
 
 # prf 設定參數
-PRF_DOCS = 10          # 虛擬相關回饋預設取前幾篇當相關文件
+PRF_DOCS = 3           # 虛擬相關回饋預設取前幾篇當相關文件 (12/12 依 qrels 調參：3 篇 nDCG@10 0.397，10 篇 0.315；第一輪 tfidf 前幾篇準確率不高，取越多越容易 drift；3 篇前 10 名未標註 13%、10 篇 1%，未標註算不相關，3 篇是在被低估的情況下仍較好)
 PRF_MAX_VEC_TERMS = 50  # 改寫後查詢向量最多保留幾個詞
 PRF_MAX_DF_RATIO = 0.05  # 排除 df 佔比超過此值的詞 (避免雜訊詞)
 
-# 盲目相關回饋 (PRF) 擴展詞數量
-EXPAND_TERMS_M = 5
+# 網頁「相關詞建議」參數 (feedback.expand_terms；與上面的 prf 無關，改這裡不影響 prf 的實驗結果)
+EXPAND_TERMS_M = 5         # 建議詞數量
+EXPAND_DOCS = 10           # 網頁「相關詞建議」從前幾篇結果找詞 (與 PRF_DOCS 分開：PRF 調參結果不影響建議詞)
 EXPAND_MIN_DOC_FREQ = 2    # 擴展詞至少要出現在幾篇候選文件 (query drift 防護：避免單一雜訊文件主導)
 EXPAND_WORDNET_BOOST = 0.2  # WordNet 同義詞加權比例
 
@@ -72,6 +73,7 @@ SEMANTIC_VECTORS_PATH = os.path.join(BASE_DIR, "semantic_vectors.npy")   # 文�
 SEMANTIC_IDS_PATH = os.path.join(BASE_DIR, "semantic_doc_ids.txt")       # 向量列順序對應的 doc ID，不進 git
 
 # 混合排序：hybrid = α × BM25 + (1−α) × 語意，兩邊分數先各自 min-max 正規化到 0~1
-HYBRID_ALPHA = 0.5   # BM25 的權重 (0 = 純語意、1 = 純 BM25)；暫定值，有 qrels 後比較 hybrid-0.x 再調
+HYBRID_ALPHA = 0.7   # BM25 的權重 (0 = 純語意、1 = 純 BM25)；12/12 依 qrels 調參：0.55～0.75 差異很小，0.7 的 P@10、nDCG@10 最高
+                     # 細掃描另外跑 (HYBRID_SWEEP 只有粗略的 5 格)，nDCG@10：0.5 0.752、0.55 0.755、0.6 0.757、0.65 0.760、0.7 0.765、0.75 0.762、0.8 0.745、0.85 0.731
 HYBRID_POOL = 100    # 候選集 = BM25 前 HYBRID_POOL 名 ∪ 語意前 HYBRID_POOL 名；各自第 HYBRID_POOL 名的分數當正規化下限
 HYBRID_SWEEP = (0.1, 0.3, 0.5, 0.7, 0.9)   # 實驗用：另外註冊成 hybrid-0.1、hybrid-0.3 ... 一次比較

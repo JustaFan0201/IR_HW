@@ -28,7 +28,7 @@ import feedback
 import semantic
 from docs import DocStore
 from analyzer import analyze, token_spans
-from config import (CLUSTER_METHOD, CLUSTER_TOP_N, DEFAULT_WEIGHTING, EXPAND_TERMS_M, HYBRID_ALPHA, PRF_DOCS,
+from config import (CLUSTER_METHOD, CLUSTER_TOP_N, DEFAULT_WEIGHTING, EXPAND_TERMS_M, HYBRID_ALPHA, EXPAND_DOCS,
                     ROCCHIO_ALPHA, ROCCHIO_BETA, ROCCHIO_GAMMA, SEMANTIC_MODEL, TOP_K,
                     WARC_FILE_PATH)
 
@@ -123,7 +123,7 @@ def scoring_terms(q, suggestions, apply_suggestions):
 def expansion_suggestions(q, top_ids, get_text, exclude_terms):
     """擴展詞建議 [(詞幹, 顯示用的原文寫法)]，最多 EXPAND_TERMS_M 個。
 
-    用模組 A 的 expand_terms() 取前 PRF_DOCS 篇的高權重詞，網頁端再做兩件事：
+    用模組 A 的 expand_terms() 取前 EXPAND_DOCS 篇的高權重詞，網頁端再做兩件事：
       - 濾掉數字、單一字母這類雜訊 (例如 7667、ý)，所以多要一些候選詞再篩
       - 索引存的是詞幹 (sauc、ingredi)，從這幾篇的內文找出最常見的原文寫法 (sauce、ingredients)；
         找不到 (WARC 還沒掃完) 就顯示詞幹
@@ -397,7 +397,7 @@ class App:
         if results and not use_feedback and boolean_expression(q) is None and (self.store.ready or not model_query):
             get_text = (lambda d: (self.store.get(d) or (None, ""))[1]) if self.store.ready else (lambda d: "")
             # 選了某一群時，建議詞取自該群 (與畫面上的文件一致)
-            source_ids = shown[:PRF_DOCS] if selected is not None else [doc_id for doc_id, _ in results[:PRF_DOCS]]
+            source_ids = shown[:EXPAND_DOCS] if selected is not None else [doc_id for doc_id, _ in results[:EXPAND_DOCS]]
             source_text = (f"群 {selected} 的前 {len(source_ids)} 篇" if selected is not None
                            else f"前 {len(source_ids)} 篇")
             exclude = set(analyze(q)) | set(scoring_terms(q, suggestions, apply_suggestions)[0])

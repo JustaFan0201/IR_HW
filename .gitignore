@@ -17,3 +17,6 @@ Thumbs.db
 # 語意檢索向量 (python semantic.py --build 產生)
 *.npy
 semantic_doc_ids.txt
+
+# 評估實驗輸出 (python SourceCode/RunExperiments.py 產生)
+final_project/eval/results/
