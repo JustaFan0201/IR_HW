@@ -45,7 +45,7 @@ ROCCHIO_BETA = 0.75  # 相關文件向量權重
 ROCCHIO_GAMMA = 0.15 # 不相關文件向量權重
 
 # prf 設定參數
-PRF_DOCS = 10          # 虛擬相關回饋預設取前幾篇當相關文件
+PRF_DOCS = 3           # 虛擬相關回饋預設取前幾篇當相關文件 (12/12 依 qrels 調參：3 篇 nDCG@10 0.397，10 篇 0.315；第一輪 tfidf 前幾篇準確率不高，取越多越容易 drift)
 PRF_MAX_VEC_TERMS = 50  # 改寫後查詢向量最多保留幾個詞
 PRF_MAX_DF_RATIO = 0.05  # 排除 df 佔比超過此值的詞 (避免雜訊詞)
 
@@ -72,6 +72,6 @@ SEMANTIC_VECTORS_PATH = os.path.join(BASE_DIR, "semantic_vectors.npy")   # 文�
 SEMANTIC_IDS_PATH = os.path.join(BASE_DIR, "semantic_doc_ids.txt")       # 向量列順序對應的 doc ID，不進 git
 
 # 混合排序：hybrid = α × BM25 + (1−α) × 語意，兩邊分數先各自 min-max 正規化到 0~1
-HYBRID_ALPHA = 0.5   # BM25 的權重 (0 = 純語意、1 = 純 BM25)；暫定值，有 qrels 後比較 hybrid-0.x 再調
+HYBRID_ALPHA = 0.7   # BM25 的權重 (0 = 純語意、1 = 純 BM25)；12/12 依 qrels 調參：0.55～0.75 差異很小，0.7 的 P@10、nDCG@10 最高
 HYBRID_POOL = 100    # 候選集 = BM25 前 HYBRID_POOL 名 ∪ 語意前 HYBRID_POOL 名；各自第 HYBRID_POOL 名的分數當正規化下限
 HYBRID_SWEEP = (0.1, 0.3, 0.5, 0.7, 0.9)   # 實驗用：另外註冊成 hybrid-0.1、hybrid-0.3 ... 一次比較
