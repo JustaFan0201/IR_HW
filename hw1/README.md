@@ -80,9 +80,8 @@ python SourceCode/SkipPointer.py query download linux
 
 ---
 
-## 6. 補充說明
+## 6. 注意事項
 
-* **文件 ID**：使用 WARC 標頭的 `WARC-TREC-ID` (例如 `clueweb09-en0000-02-00000`)。
-* **詞的位置**：由 0 開始計算；移除停用詞後，位置不會重新編號 (會留下空位)。
-* **斷詞**：使用 Solr 的 StandardTokenizer，標點符號會被切掉。
 * **Solr 記憶體**：預設只有 512 MB，匯入完整的 1 GB 資料前建議先調高。啟動前在 CMD 執行 `set SOLR_HEAP=2g`，再執行 `start_solr.bat`。
+
+設計說明與實測數據見 [REPORT.md](REPORT.md)。
