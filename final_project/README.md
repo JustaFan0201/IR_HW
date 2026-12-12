@@ -96,7 +96,9 @@ python SourceCode/Pooling.py annotate --methods tfidf bm25 --depth 20      # 標
 python SourceCode/RunExperiments.py --plugins semantic feedback            # 比較所有方法 (含語意、混合、虛擬回饋)
 ```
 
-`--plugins semantic` 會載入 `semantic`、`hybrid`，以及固定 α 的 `hybrid-0.1`～`hybrid-0.9`，用來決定 `HYBRID_ALPHA`。
+`--plugins semantic` 會載入 `semantic`、`hybrid`，以及固定 α 的 `hybrid-0.1`～`hybrid-0.9`，用來決定 `HYBRID_ALPHA`。結果存在 `eval/results/`（`summary.csv`、`per_query.csv`、`by_type.csv`、`comparison.png`）。
+
+目前的 `HYBRID_ALPHA`、`PRF_DOCS` 是用這份 qrels 調出來的，報告的分數會偏樂觀。
 
 ## 5. 設定（`SourceCode/config.py`）
 
@@ -105,10 +107,14 @@ python SourceCode/RunExperiments.py --plugins semantic feedback            # 比
 | 參數 | 模組 | 說明 | 預設 |
 |---|---|---|---|
 | `ROCCHIO_ALPHA`、`ROCCHIO_BETA`、`ROCCHIO_GAMMA` | A | Rocchio 的原查詢／相關／不相關權重 | `1.0`、`0.75`、`0.15` |
+| `PRF_DOCS` | A | 虛擬相關回饋取前幾篇當相關文件 | `3` |
 | `EXPAND_TERMS_M` | A | 相關詞建議的數量 | `5` |
+| `EXPAND_DOCS` | A | 相關詞建議從前幾篇結果找詞 | `10` |
+| `EXPAND_MIN_DOC_FREQ` | A | 相關詞至少要出現在幾篇前幾名文件裡（避免單一雜訊文件主導） | `2` |
+| `EXPAND_WORDNET_BOOST` | A | 相關詞是查詢詞的 WordNet 同義詞時的加權比例（0 = 不用 WordNet） | `0.2` |
 | `CLUSTER_METHOD`、`CLUSTER_TOP_N` | B | 預設分群方式（`kmeans`／`hier`）、對前幾篇分群 | `kmeans`、`100` |
 | `SEMANTIC_MODEL` | C | sentence-transformers 模型 | `all-MiniLM-L6-v2` |
-| `HYBRID_ALPHA` | C | 混合排序中 BM25 的權重（0 = 純語意、1 = 純 BM25） | `0.5` |
+| `HYBRID_ALPHA` | C | 混合排序中 BM25 的權重（0 = 純語意、1 = 純 BM25） | `0.7` |
 
 ## 6. 程式結構（`SourceCode/`）
 

@@ -51,6 +51,7 @@ PRF_MAX_DF_RATIO = 0.05  # 排除 df 佔比超過此值的詞 (避免雜訊詞)
 
 # 盲目相關回饋 (PRF) 擴展詞數量
 EXPAND_TERMS_M = 5
+EXPAND_DOCS = 10           # 網頁「相關詞建議」從前幾篇結果找詞 (與 PRF_DOCS 分開：PRF 調參結果不影響建議詞)
 EXPAND_MIN_DOC_FREQ = 2    # 擴展詞至少要出現在幾篇候選文件 (query drift 防護：避免單一雜訊文件主導)
 EXPAND_WORDNET_BOOST = 0.2  # WordNet 同義詞加權比例
 
