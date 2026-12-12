@@ -4,6 +4,16 @@ from config import (ROCCHIO_ALPHA, ROCCHIO_BETA, ROCCHIO_GAMMA, EXPAND_TERMS_M,
                      TOP_K, PRF_DOCS, PRF_MAX_VEC_TERMS, PRF_MAX_DF_RATIO, EXPAND_MIN_DOC_FREQ, EXPAND_WORDNET_BOOST)
 import re
 from nltk.corpus import wordnet as wn
+import threading
+
+_WORDNET_AVAILABLE = True
+_wordnet_lock = threading.Lock()
+try:
+    with _wordnet_lock:
+        wn.ensure_loaded()
+except LookupError:
+    _WORDNET_AVAILABLE = False
+
 def rocchio(query_vec: dict[str, float],
             rel_ids: list[str],
             nonrel_ids: list[str],
@@ -42,14 +52,29 @@ def rocchio(query_vec: dict[str, float],
     # 剔除權重 <= 0 的詞
     return {term: w for term, w in new_vec.items() if w > 0}
 
-def _wordnet_synonym_stems(query: str) -> set[str]:
-    """取得 query 原始字詞的 WordNet 同義詞，經過 analyze() 轉成詞幹後回傳集合。
-    找不到 wordnet 資料或沒有同義詞時回傳空集合，不中斷。"""
+
+def _wordnet_synonym_stems(terms) -> set[str]:
+    """取得已解析查詢詞 (terms，例如 orig_terms；不是原始查詢字串) 的 WordNet 同義詞，
+    經過 analyze() 轉成詞幹後回傳集合。
+
+    terms 必須是已經排除布林運算子 (AND/OR/NOT)、已展開萬用字元、
+    且已套用拼字校正的詞，確保同義詞查的是使用者實際搜尋的詞，而不是運算子或錯字。
+
+    wordnet 語料庫未下載時回傳空集合，不中斷 (用模組層級旗標避免每次都重新觸發 LookupError)。
+    """
+    global _WORDNET_AVAILABLE
+    if not _WORDNET_AVAILABLE:
+        return set()
+
     synonym_stems = set()
-    for word in re.findall(r"[a-zA-Z]+", query):
+    for term in terms:
+        if not re.fullmatch(r"[a-zA-Z]+", term):
+            continue
         try:
-            synsets = wn.synsets(word)
+            with _wordnet_lock:
+                synsets = wn.synsets(term)
         except LookupError:
+            _WORDNET_AVAILABLE = False  # 關鍵：記住失敗，避免之後每次都重試
             return set()
         for syn in synsets:
             for lemma in syn.lemma_names():
@@ -65,12 +90,16 @@ def expand_terms(query: str,
     """回傳建議擴展詞 [(詞, 分數)]，分數高到低，最多 m 個，不含原查詢已有的詞。
 
     以 top_ids 文件的詞共現 (tf-idf 權重加總) 為主要依據；
-    若候選詞同時是原查詢字詞的 WordNet 同義詞，額外加權 wordnet_boost 比例
-    (只影響排序，不會把 wordnet 同義詞當成新候選詞加進來)。
+    若候選詞同時是 orig_terms (已解析/校正後的查詢詞) 的 WordNet 同義詞，
+    額外加權 wordnet_boost 比例 (只影響排序，不會把 wordnet 同義詞當成新候選詞加進來)。
+    同義詞查詢一律使用解析後的詞，不含布林運算子、萬用字元字根、或拼字校正前的原字，
+    避免 OR/NOT 這類運算子或錯字污染加權結果。
 
     query drift 防護：候選詞至少要出現在 min_doc_freq 篇 top_ids 文件裡才列入候選，
     避免單一篇文件 (常見於雜訊/垃圾頁面，例如重複堆砌網域名稱的網頁) 的極端權重
     主導整組擴展詞；回傳數量固定 <= m，避免無限制擴張查詢向量。
+    候選文件篇數過少 (< 3 篇) 時，門檻自動降為 1，避免「要求每個詞都要在所有文件出現」
+    導致幾乎必定回傳空結果。
 
     若呼叫端已經做過拼字校正或布林/萬用字元展開，要透過 already_analyzed_terms 傳入，
     確保排除的詞跟實際拿去搜尋的詞一致；不傳的話則退回用 query 自行分析。
@@ -100,16 +129,21 @@ def expand_terms(query: str,
             term_scores[term] = term_scores.get(term, 0.0) + w
             term_doc_count[term] = term_doc_count.get(term, 0) + 1
 
-    # query drift 防護：候選文件數不足 min_doc_freq 時自動降級，避免只有 1~2 篇候選文件時全軍覆沒
-    effective_min_doc_freq = min(min_doc_freq, len(top_ids)) if top_ids else min_doc_freq
+    # query drift 防護：候選文件數過少 (< 3 篇) 時門檻直接降為 1，
+    # 否則「每個詞都要出現在全部 2 篇文件」常導致全軍覆沒 (回傳 0 個建議詞)
+    if len(top_ids) < 3:
+        effective_min_doc_freq = 1
+    else:
+        effective_min_doc_freq = min_doc_freq
     term_scores = {
         t: w for t, w in term_scores.items()
         if term_doc_count.get(t, 0) >= effective_min_doc_freq
     }
 
-    # WordNet 輔助：原查詢詞的同義詞，若同時是共現候選詞，額外加權提升排序 (不新增候選詞)
+    # WordNet 輔助：orig_terms (已解析/校正後的查詢詞) 的同義詞，
+    # 若同時是共現候選詞，額外加權提升排序 (不新增候選詞)
     if wordnet_boost > 0:
-        synonym_stems = _wordnet_synonym_stems(query) - orig_terms
+        synonym_stems = _wordnet_synonym_stems(orig_terms) - orig_terms
         for term in term_scores:
             if term in synonym_stems:
                 term_scores[term] *= (1 + wordnet_boost)
