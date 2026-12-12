@@ -38,7 +38,7 @@ python SourceCode/WebApp.py                 # 開啟 http://127.0.0.1:8000
 python SourceCode/WebApp.py --port 8080 --weighting bm25 --champion 1000
 ```
 
-搜尋框可用所有查詢語法，有權重方案與顯示筆數選單、拼字建議連結、結果摘要 (標示查詢詞)，點標題看全文。摘要讀自 `../hw1/02.warc`，找不到時仍可搜尋，只是沒有摘要。啟動後約 20 秒載入索引。
+搜尋框可用所有查詢語法，有權重方案與顯示筆數選單、拼字建議連結、結果摘要 (標示查詢詞)，點標題看全文。摘要讀自 HW1 的 WARC 檔 (`config.py` 的 `WARC_FILE_PATH`，預設 `../hw1/02.warc`)，找不到時仍可搜尋，只是沒有摘要。啟動後約 20 秒載入索引。
 
 ## 3. 支援的查詢
 
@@ -66,8 +66,8 @@ python SourceCode/WebApp.py --port 8080 --weighting bm25 --champion 1000
 
 ```bash
 python SourceCode/Search.py --champion 200               # 互動模式
-python SourceCode/Search.py --champion 200 --weighting bm25
+python SourceCode/Search.py --champion 1000 --weighting bm25
 python SourceCode/Benchmark.py                           # 速度與排名差異比較
 ```
 
-R 越小越快、越不準；`tfidf` 用 R=200 是不錯的折衷。作法與實測結果見 [REPORT.md](REPORT.md) 第 5 節。
+R 越小越快、越不準；`tfidf` 用 R=200 是不錯的折衷，`bm25` 要 R=1000 才接近精確結果。作法與實測結果見 [REPORT.md](REPORT.md) 第 5 節。

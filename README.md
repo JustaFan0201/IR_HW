@@ -13,7 +13,7 @@
 
 ## Solr 環境建置 (HW1 用)
 
-只有 HW1 需要 Solr；HW2 之後都是純 Python，直接讀 HW1 匯出的 `HW1.txt`。
+只有 HW1 需要 Solr；HW2 之後都不需要 Solr，直接讀 HW1 匯出的 `HW1.txt` (HW3 另外需要 Ollama，見 [`hw3/README.md`](hw3/README.md))。
 
 ### 1. 下載與安裝 JDK 17
 

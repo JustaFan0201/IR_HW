@@ -16,7 +16,7 @@
 
 以下指令都在 `hw3/` 資料夾下執行 (`cd hw3`)。
 
-參數 (模型、權重方案、放進 Context 的文件數與字數、批次模式的檔案) 在 `SourceCode/config.py`，命令列參數可臨時覆蓋。
+參數在 `SourceCode/config.py`：模型 `DEFAULT_MODEL`、權重方案 `DEFAULT_WEIGHTING`、放進 Context 的文件數 `RAG_TOP_K` 與每篇字數 `RAG_CONTEXT_CHARS`、批次模式的檔案。模型、文件數、權重方案也可以用下面的 `--model`、`--top`、`--weighting` 臨時指定。
 
 ### 嵌入學號 (特殊 token)
 

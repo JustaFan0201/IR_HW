@@ -59,4 +59,4 @@ generate_rag_response("112590013", use_rag=True)    # 有 RAG：LLM 回應 + 檢
 docs, error = retrieve("112590013", top_k=3)        # 只做檢索
 ```
 
-第一次呼叫時才載入索引與 WARC (import 本身不會卡住)。
+要在 `hw3/SourceCode/` 下執行 (或把它加進 `sys.path`)。第一次呼叫時才載入索引與 WARC (import 本身不會卡住)。
