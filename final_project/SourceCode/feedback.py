@@ -1,5 +1,5 @@
 import Search as S
-from analyzer import analyze
+from analyzer import analyze, token_spans
 from config import (ROCCHIO_ALPHA, ROCCHIO_BETA, ROCCHIO_GAMMA, EXPAND_TERMS_M,
                      TOP_K, PRF_DOCS, PRF_MAX_VEC_TERMS, PRF_MAX_DF_RATIO, EXPAND_MIN_DOC_FREQ, EXPAND_WORDNET_BOOST)
 import re
@@ -97,7 +97,7 @@ def _wordnet_synonym_stems(literal_terms) -> set[str]:
     synonym_stems = set()
     for word in literal_terms:
         word = word.lower()
-        if not re.fullmatch(r"[a-zA-Z]+", word):
+        if not re.fullmatch(r"\w+(?:['’-]\w+)*", word):
             continue
         with _wordnet_lock:
             if not _WORDNET_AVAILABLE:  # 可能剛被其他執行緒停用
@@ -109,10 +109,23 @@ def _wordnet_synonym_stems(literal_terms) -> set[str]:
                 _disable_wordnet(error)
                 return set()
         for lemma_name in lemma_names:
-            if "_" in lemma_name:
-                continue  # 跳過多字片語，避免被拆散成無關的單字加分
+            if not re.fullmatch(r"[A-Za-z]+", lemma_name):
+                continue  # 跳過含 _ - ' 的 lemma，避免 analyze() 拆出 line、site 這類碎片
             synonym_stems.update(analyze(lemma_name))
     return synonym_stems
+
+def _positive_literal_words(query: str) -> list[str]:
+    """取 query 中要查 WordNet 的原字：依索引的切詞規則，排除停用詞、NOT 底下的詞與萬用字元。"""
+    text = re.sub(r"\S*\*\S*", " ", query)  # 整個拿掉含 * 的字，避免留下碎片
+    words = [(text[start:end], stem) for start, end, stem in token_spans(text) if analyze(text[start:end])]
+    try:
+        expression = S.parse_boolean_query(query)
+    except ValueError:
+        expression = None
+    if expression is not None:
+        positive = set(S.get_boolean_terms(expression, include_wildcard=False))
+        words = [(word, stem) for word, stem in words if stem in positive]
+    return [word for word, _ in words]
 
 def expand_terms(query: str,
                  top_ids: list[str],
@@ -128,12 +141,12 @@ def expand_terms(query: str,
     同義詞查詢使用解析後、去除布林運算子與萬用字元的原文單字 (非詞幹，WordNet
     查不到詞幹)，並在套用拼字校正後才查，避免運算子或錯字污染加權結果。
 
-    query drift 防護：候選詞至少要出現在 min(min_doc_freq, 候選文件數-1 的上限)
-    篇 top_ids 文件裡才列入候選，候選文件數過少時自動降低門檻，避免全軍覆沒。
+    query drift 防護：候選詞至少要出現在 min(min_doc_freq, 候選文件數) 篇 top_ids 文件裡
+    才列入候選；若沒有任何詞達到門檻，退回不過濾的結果，避免建議全部消失。
 
     若呼叫端已經做過拼字校正或布林/萬用字元展開，要透過 already_analyzed_terms 傳入，
     確保排除的詞跟實際拿去搜尋的詞一致；不傳的話則退回用 query 自行分析。
-    WordNet 仍用 query 裡取詞幹前的原字查；拼字建議換上的詞沒有原字，只能用詞幹查。
+    WordNet 只查 query 裡的正向字面詞 (取詞幹前的原字)；拼字建議換上的詞沒有原字，不做同義詞加權。
 
     註：若 query 為布林語法錯誤（例如引號不成對）或只含停用詞，
     Search.parse_boolean_query 內部會丟出 ValueError，此函式會將其視為
@@ -141,20 +154,12 @@ def expand_terms(query: str,
     """
     if already_analyzed_terms is not None:
         orig_terms = set(already_analyzed_terms)
-        # WordNet 要用原字查 (詞幹如 ingredi 查不到)：從 query 取，略過停用詞
-        literal_words = [w for w in re.findall(r"[a-zA-Z]+", query) if analyze(w)]
-        # query 裡沒有的詞 (拼字建議換上的) 只有詞幹可用
-        query_stems = set(analyze(query))
-        literal_words += [t for t in already_analyzed_terms if t not in query_stems]
     else:
         orig_terms = set(analyze(query))
-        literal_words = re.findall(r"[a-zA-Z]+", query)
         try:
             expression = S.parse_boolean_query(query)
             if expression is not None:
                 orig_terms.update(S.get_boolean_terms(expression))
-                literal_words = [w for w in literal_words
-                                 if w.upper() not in ("AND", "OR", "NOT")]
         except ValueError:
             pass
 
@@ -168,16 +173,16 @@ def expand_terms(query: str,
             term_scores[term] = term_scores.get(term, 0.0) + w
             term_doc_count[term] = term_doc_count.get(term, 0) + 1
 
-    # query drift 防護：門檻不超過「候選文件數 - 1」，避免候選文件數略多於門檻但仍全軍覆沒
-    effective_min_doc_freq = min(min_doc_freq, max(1, len(top_ids) - 1)) if top_ids else min_doc_freq
+    # query drift 防護：門檻不超過候選文件數；全部被濾掉時退回不過濾
+    effective_min_doc_freq = min(min_doc_freq, len(top_ids))
     term_scores = {
         t: w for t, w in term_scores.items()
-        if term_doc_count.get(t, 0) >= effective_min_doc_freq
-    }
+        if term_doc_count[t] >= effective_min_doc_freq
+    } or term_scores
 
     # WordNet 輔助：用原文單字 (非詞幹) 查同義詞，轉詞幹後跟共現候選詞比對
     if wordnet_boost > 0:
-        synonym_stems = _wordnet_synonym_stems(literal_words) - orig_terms
+        synonym_stems = _wordnet_synonym_stems(_positive_literal_words(query)) - orig_terms
         for term in term_scores:
             if term in synonym_stems:
                 term_scores[term] *= (1 + wordnet_boost)
