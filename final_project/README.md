@@ -96,7 +96,7 @@ python SourceCode/Pooling.py annotate --methods tfidf bm25 --depth 20      # 標
 python SourceCode/RunExperiments.py --plugins semantic feedback            # 比較所有方法 (含語意、混合、虛擬回饋)
 ```
 
-`--plugins semantic` 會載入 `semantic`、`hybrid`，以及固定 α 的 `hybrid-0.1`～`hybrid-0.9`，用來決定 `HYBRID_ALPHA`。結果存在 `eval/results/`（`summary.csv`、`per_query.csv`、`by_type.csv`、`comparison.png`）。
+`--plugins semantic` 會載入 `semantic`、`hybrid`，以及固定 α 的 `hybrid-0.1`～`hybrid-0.9`，用來決定 `HYBRID_ALPHA`。結果存在 `eval/results/`（`summary.csv`、`per_query.csv`、`by_type.csv`、`comparison.png`，以及 `runs/<方法>.run` 的 TREC 格式排序結果），這個資料夾不進 git，各自跑出來。
 
 目前的 `HYBRID_ALPHA`、`PRF_DOCS` 是用這份 qrels 調出來的，報告的分數會偏樂觀。
 
