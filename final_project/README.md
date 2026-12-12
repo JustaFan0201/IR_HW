@@ -67,6 +67,6 @@ python SourceCode/semantic.py footwear --hybrid           # 混合排序
 python SourceCode/RunExperiments.py --plugins semantic feedback
 ```
 
-結果輸出到 `eval/results/`（`summary.csv`、`comparison.png` 等）。標註與評估的細節見 [`eval/D_README.md`](eval/D_README.md)。
+結果輸出到 `eval/results/`（`summary.csv`、`comparison.png` 等）。標註工具與標註準則見 `SourceCode/Pooling.py` 開頭的說明。
 
 參數都在 `SourceCode/config.py`，說明見檔內註解。
