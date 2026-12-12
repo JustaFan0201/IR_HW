@@ -16,6 +16,7 @@ cd final_project
 
 ```bash
 pip install -r requirements.txt
+python -c "import nltk; nltk.download('wordnet')"
 ```
 
 `requirements.txt` 包含 nltk、numpy、sentence-transformers。第一次使用語意檢索時，會自動下載 `all-MiniLM-L6-v2` 模型（約 90MB）。
