@@ -50,6 +50,20 @@ def rocchio(query_vec: dict[str, float],
     # 剔除權重 <= 0 的詞
     return {term: w for term, w in new_vec.items() if w > 0}
 
+def _disable_wordnet(error: Exception) -> None:
+    """停用同義詞加權並警告一次；呼叫端必須已持有 _wordnet_lock。"""
+    global _wordnet_checked, _WORDNET_AVAILABLE
+    if _wordnet_checked and not _WORDNET_AVAILABLE:
+        return
+    _wordnet_checked, _WORDNET_AVAILABLE = True, False
+    warnings.warn(
+        f"WordNet 語料庫無法使用 ({type(error).__name__}: {error})，expand_terms() 的同義詞加權功能將停用 "
+        "(不影響主要的共現擴展詞功能)。"
+        "請執行 python -c \"import nltk; nltk.download('wordnet'); nltk.download('omw-1.4')\"；"
+        "若下載曾中斷，請先刪除不完整的 wordnet.zip",
+        RuntimeWarning
+    )
+
 def _ensure_wordnet_loaded() -> bool:
     """第一次呼叫時嘗試載入 wordnet，之後直接回傳快取的結果，不重複嘗試。"""
     global _wordnet_checked, _WORDNET_AVAILABLE
@@ -61,15 +75,9 @@ def _ensure_wordnet_loaded() -> bool:
         try:
             wn.ensure_loaded()
             _WORDNET_AVAILABLE = True
-        except LookupError:
-            _WORDNET_AVAILABLE = False
-            warnings.warn(
-                "WordNet 語料庫未安裝，expand_terms() 的同義詞加權功能將停用 "
-                "(不影響主要的共現擴展詞功能)。"
-                "請執行 python -c \"import nltk; nltk.download('wordnet'); nltk.download('omw-1.4')\"",
-                RuntimeWarning
-            )
-        _wordnet_checked = True
+            _wordnet_checked = True
+        except Exception as error:  # 缺檔是 LookupError，zip 損毀是 BadZipFile
+            _disable_wordnet(error)
     return _WORDNET_AVAILABLE
 
 def _wordnet_synonym_stems(literal_terms) -> set[str]:
@@ -91,16 +99,19 @@ def _wordnet_synonym_stems(literal_terms) -> set[str]:
         word = word.lower()
         if not re.fullmatch(r"[a-zA-Z]+", word):
             continue
-        try:
-            with _wordnet_lock:
-                synsets = wn.synsets(word)[:_WORDNET_MAX_SYNSETS]
-        except LookupError:
-            return set()
-        for syn in synsets:
-            for lemma_name in syn.lemma_names():
-                if "_" in lemma_name:
-                    continue  # 跳過多字片語，避免被拆散成無關的單字加分
-                synonym_stems.update(analyze(lemma_name))
+        with _wordnet_lock:
+            if not _WORDNET_AVAILABLE:  # 可能剛被其他執行緒停用
+                return set()
+            try:
+                lemma_names = [name for syn in wn.synsets(word)[:_WORDNET_MAX_SYNSETS]
+                               for name in syn.lemma_names()]
+            except Exception as error:
+                _disable_wordnet(error)
+                return set()
+        for lemma_name in lemma_names:
+            if "_" in lemma_name:
+                continue  # 跳過多字片語，避免被拆散成無關的單字加分
+            synonym_stems.update(analyze(lemma_name))
     return synonym_stems
 
 def expand_terms(query: str,
@@ -122,6 +133,7 @@ def expand_terms(query: str,
 
     若呼叫端已經做過拼字校正或布林/萬用字元展開，要透過 already_analyzed_terms 傳入，
     確保排除的詞跟實際拿去搜尋的詞一致；不傳的話則退回用 query 自行分析。
+    WordNet 仍用 query 裡取詞幹前的原字查；拼字建議換上的詞沒有原字，只能用詞幹查。
 
     註：若 query 為布林語法錯誤（例如引號不成對）或只含停用詞，
     Search.parse_boolean_query 內部會丟出 ValueError，此函式會將其視為
@@ -129,7 +141,11 @@ def expand_terms(query: str,
     """
     if already_analyzed_terms is not None:
         orig_terms = set(already_analyzed_terms)
-        literal_words = already_analyzed_terms  # 已分析詞沒有原文資訊，退回用詞幹本身查 (效果有限但不報錯)
+        # WordNet 要用原字查 (詞幹如 ingredi 查不到)：從 query 取，略過停用詞
+        literal_words = [w for w in re.findall(r"[a-zA-Z]+", query) if analyze(w)]
+        # query 裡沒有的詞 (拼字建議換上的) 只有詞幹可用
+        query_stems = set(analyze(query))
+        literal_words += [t for t in already_analyzed_terms if t not in query_stems]
     else:
         orig_terms = set(analyze(query))
         literal_words = re.findall(r"[a-zA-Z]+", query)
