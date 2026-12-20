@@ -76,4 +76,4 @@ SEMANTIC_IDS_PATH = os.path.join(BASE_DIR, "semantic_doc_ids.txt")       # 向�
 HYBRID_ALPHA = 0.7   # BM25 的權重 (0 = 純語意、1 = 純 BM25)；12/12 依 qrels 調參：0.55～0.75 差異很小，0.7 的 P@10、nDCG@10 最高
                      # 細掃描另外跑 (HYBRID_SWEEP 只有粗略的 5 格)，nDCG@10：0.5 0.752、0.55 0.755、0.6 0.757、0.65 0.760、0.7 0.765、0.75 0.762、0.8 0.745、0.85 0.731
 HYBRID_POOL = 100    # 候選集 = BM25 前 HYBRID_POOL 名 ∪ 語意前 HYBRID_POOL 名；各自第 HYBRID_POOL 名的分數當正規化下限
-HYBRID_SWEEP = (0.1, 0.3, 0.5, 0.7, 0.9)   # 實驗用：另外註冊成 hybrid-0.1、hybrid-0.3 ... 一次比較
+HYBRID_SWEEP = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)  # 實驗用：另外註冊成 hybrid-0.1、hybrid-0.3 ... 一次比較
